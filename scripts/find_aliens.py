@@ -1,6 +1,7 @@
 # Alien finder: a small CNN trained on the hand-checked rows scores every image; the top unchecked ones
 # are shown for review and written back to find_aliens.csv. Same settings as clean_dataset.ipynb.
 
+import os
 import random
 import numpy as np
 import pandas as pd
@@ -26,9 +27,12 @@ WD = 1e-2  # weight decay
 EPOCHS = 50  # epochs
 THRESHOLD = 0.75  # score above this = alien
 FLAG_COLS = ["is_alien", "anomaly"]  # hand flags used by the notebook export
-CSV_PATH = "dataset_processed/find_aliens.csv"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (scripts/ is one level down)
+CSV_PATH = os.path.join(ROOT, "dataset_processed", "find_aliens.csv")
 
 N_LABELED = 600  # rows 0..N_LABELED-1 were checked by hand (aliens AND non-aliens)
+WRITE_BACK = False  # True only after filling not_alien / flags below by hand from the top-40 grid:
+                    # the write-back marks every shown image not in not_alien as an alien in find_aliens.csv
 
 # helper classes and functions
 
@@ -116,7 +120,7 @@ for label, count in zip(labels, counts):
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(f"device: {device}")
 
-X_raw = load_images(train_df["id"], "dataset_original/train")
+X_raw = load_images(train_df["id"], os.path.join(ROOT, "dataset_original", "train"))
 # labelled = checked by hand (first N_LABELED rows) + every alien found so far
 train_mask = (train_df.index < N_LABELED) | (train_df["is_alien"] == 1)
 train_mask = torch.from_numpy(train_mask.to_numpy().copy())
@@ -214,4 +218,7 @@ train_df.loc[
 ] = 1
 for col, ids in flags.items():
     train_df.loc[train_df["id"].isin(ids), col] = 1
-train_df.drop(columns="score").to_csv(CSV_PATH, index=False)
+if WRITE_BACK:
+    train_df.drop(columns="score").to_csv(CSV_PATH, index=False)
+else:
+    print(f"not written ({CSV_PATH} unchanged): set WRITE_BACK = True after reviewing the grid")

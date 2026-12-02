@@ -204,7 +204,7 @@ cython_debug/
 #   can be found at https://github.com/github/gitignore/blob/main/Global/VisualStudioCode.gitignore
 #   and can be added to the global gitignore or merged into this file. However, if you prefer, you
 #   could uncomment the following to ignore the entire vscode folder
-# .vscode/
+.vscode/
 # Temporary file for partial code execution
 tempCodeRunnerFile.py
 
@@ -230,7 +230,17 @@ dataset_processed/*
 !dataset_processed/find_aliens.csv
 !dataset_processed/duplicate_review.csv
 !dataset_processed/cleaning.csv
+!dataset_processed/label_review.csv
 
 # docs folder 
 docs/
 
+# project outputs, re-created by the scripts (gitignore comments must be on their own line)
+# training runs: weights, plots, predictions, submissions
+runs/
+# experiments.py output per plan
+experiments/*
+# model weights anywhere
+*.pt
+# python scripts/augmentation.py preview
+aug_preview.png

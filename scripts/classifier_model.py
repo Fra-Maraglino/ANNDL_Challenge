@@ -1,0 +1,367 @@
+# this file contains the config, model, training loop, data loading and prediction of the classifier
+# data: dataset_processed/ (written by clean_dataset.ipynb + copy_clean.py); augmentation: augmentation.py
+# quick check:  python scripts/classifier_model.py   (split sizes, disjointness, one batch, model size)
+
+# import
+import math
+import os
+import random
+from dataclasses import dataclass, field
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from sklearn.model_selection import StratifiedKFold
+from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
+from torch.utils.data import DataLoader, Dataset, RandomSampler
+from torchvision.io import read_image
+from tqdm import tqdm
+
+from sabotage import estimate_gain, noise_level, ungain
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (scripts/ is one level down)
+# cuDNN times its conv algorithms once per input shape and keeps the fastest (inputs are always 256x256).
+# Same convolution, only the summation order differs (like any GPU run); precision is a separate switch
+# (convs run in TF32 either way: torch.backends.cudnn.conv.fp32_precision). Not a Config field: no result change.
+torch.backends.cudnn.benchmark = True
+TEST_NOISE_P50 = 0.0174   # median sabotage.noise_level of the test set (findings §2c): test is cleaner than train
+
+
+# helpers
+@dataclass
+class Config:
+    data_dir: str = os.path.join(ROOT, "dataset_processed")    # cleaned train set: train.csv + train/
+    test_dir: str = os.path.join(ROOT, "dataset_original", "test")  # read-only
+    ungain: bool = True                  # divide the sabotage gain out of the train images at load (findings §2b);
+                                         # test is never touched: its bright skies are natural (noise not amplified)
+    num_classes: int = 10
+    channels: tuple = (32, 64, 128, 256, 512, 512)  # one conv block per entry
+    dropout: float = 0.3
+    batch_size: int = 64
+    tta: bool = True                     # predict(): average softmax over the 8 rot90/flips (training/val curves: off)
+    amp: bool = False                    # bfloat16 autocast: ~half the memory, faster; F1 not proven equal -> ablate before using
+    epochs: int = 150                    # upper bound; "plateau" stops earlier, after its last lr drop
+    warmup_epochs: int = 3               # linear lr warmup
+    lr: float = 2e-3                     # start high: the plateau scheduler brings it down when val stalls
+    scheduler: str = "plateau"           # "plateau": lr x plateau_factor when val F1 has not improved for more than
+                                         #   plateau_patience epochs; stop once lr < lr * min_lr_factor
+                                         # "cosine": to ~0 at epoch `epochs`
+    plateau_patience: int = 8
+    plateau_factor: float = 0.3
+    min_lr_factor: float = 0.01          # 0.3^4 < 0.01: four lr drops, then stop
+    weight_decay: float = 1e-4           # AdamW, conv/linear weights only (not BatchNorm weights, not biases)
+    ema: float = 0.0                     # EMA of the weights, decay per step (e.g. 0.998); 0 = off -> ablation
+    label_smoothing: float = 0.0         # PLACEHOLDER: 0.1 if labels are noisy
+    class_weighting: str = "sqrt"        # PLACEHOLDER: "sqrt" | "inverse" | "none"; metric is weighted F1, so ablate vs "none"
+    val_frac: float = 0.2                # 70/20/10 split of the processed set: train / val / holdout
+    holdout_frac: float = 0.1            # local test: scored once per run, never used for any choice
+    split_seed: int = 0                  # fixed apart from seed, so every run sees the same split
+    fold: int = -1                       # -1: fixed 70/20/10; k >= 0: CV fold k of n_folds on the 90% (holdout unchanged)
+    n_folds: int = 5
+    seed: int = 72
+    num_workers: int = 10
+    device: str = field(default_factory=lambda: "cuda" if torch.cuda.is_available() else "cpu")
+
+
+def from_dict(cls, d):
+    """Config/AugConfig from a dict (flags or run.json): lists back to tuples, unknown keys rejected."""
+    return cls(**{k: tuple(v) if isinstance(v, list) else v for k, v in d.items()})
+
+
+def seed_everything(seed):
+    random.seed(seed); np.random.seed(seed); torch.manual_seed(seed); torch.cuda.manual_seed_all(seed)
+
+
+def load_images(ids, folder):
+    """Stack PNGs into one in-memory (N,3,H,W) uint8 tensor."""
+    return torch.stack([read_image(os.path.join(folder, f"{i}.png"))[:3] for i in ids])
+
+
+def split(df, val_frac, holdout_frac, seed, fold=-1, n_folds=5):
+    """Stratified (per-class) split -> (train_df, val_df, holdout_df).
+    The holdout (holdout_frac of the whole set) depends only on seed, so it is the same for every run and fold.
+    fold = -1: val is val_frac of the whole set; fold = k: val is fold k of a stratified n_folds split of the rest.
+    Not grouped: no near-duplicates left in dataset_processed (max cos 0.984, all different galaxies)."""
+    hold = df.groupby("label").sample(frac=holdout_frac, random_state=seed)
+    rest = df.drop(hold.index)
+    if fold < 0:
+        val = rest.groupby("label").sample(frac=val_frac / (1 - holdout_frac), random_state=seed)
+    else:
+        assert fold < n_folds, f"fold {fold} >= n_folds {n_folds}"
+        folds = StratifiedKFold(n_folds, shuffle=True, random_state=seed).split(rest, rest["label"])
+        val = rest.iloc[list(folds)[fold][1]]
+    return tuple(d.reset_index(drop=True) for d in (rest.drop(val.index), val, hold))
+
+
+# model class
+def conv_block(c_in, c_out):
+    return nn.Sequential(
+        nn.Conv2d(c_in, c_out, 3, padding=1, bias=False), nn.BatchNorm2d(c_out), nn.ReLU(inplace=True),
+        nn.Conv2d(c_out, c_out, 3, padding=1, bias=False), nn.BatchNorm2d(c_out), nn.ReLU(inplace=True),
+        nn.MaxPool2d(2),
+    )
+
+
+class GalaxyCNN(nn.Module):
+    """Plain conv stack -> global average pool -> linear head. Depth/width set by cfg.channels."""
+    # PLACEHOLDER: swap for a pretrained backbone (e.g. torchvision resnet18 / efficientnet_b0) if allowed
+
+    def __init__(self, cfg: Config):
+        super().__init__()
+        chans = (3, *cfg.channels)
+        self.features = nn.Sequential(*[conv_block(a, b) for a, b in zip(chans, chans[1:])])
+        self.head = nn.Sequential(nn.Flatten(), nn.Dropout(cfg.dropout), nn.Linear(chans[-1], cfg.num_classes))
+
+    def forward(self, x):                       # x: (B,3,H,W) float, normalized
+        x = self.features(x)
+        x = F.adaptive_avg_pool2d(x, 1)          # PLACEHOLDER: avg vs avg+max pooling
+        return self.head(x)
+
+
+# class helpers and functions
+def count_params(model):
+    return sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+
+def class_weights(labels, num_classes, mode):
+    """Per-class loss weights from train label counts, scaled so the mean weight per sample is 1."""
+    counts = torch.bincount(torch.tensor(np.asarray(labels)), minlength=num_classes).float()
+    w = {"inverse": 1 / counts, "sqrt": counts.rsqrt(), "none": torch.ones(num_classes)}[mode]
+    return w * counts.sum() / (w * counts).sum()
+
+
+def f1_scores(y, pred, num_classes):
+    """(weighted F1, per-class F1, confusion matrix rows=true cols=pred).
+    Weighted F1 = the Kaggle metric: per-class F1 averaged with weights n_c / N (n_c = true count of class c)."""
+    cm = np.bincount(y * num_classes + pred, minlength=num_classes ** 2).reshape(num_classes, num_classes)
+    f1 = 2 * np.diag(cm) / np.maximum(cm.sum(0) + cm.sum(1), 1)
+    return float((f1 * cm.sum(1)).sum() / cm.sum()), f1, cm
+
+
+def evaluate(y, probs, num_classes):
+    """Scores of predicted probabilities, as saved in run.json."""
+    weighted, f1, cm = f1_scores(y, probs.argmax(1), num_classes)
+    return {"weighted_f1": weighted, "per_class_f1": f1.round(4).tolist(), "confusion_matrix": cm.tolist()}
+
+
+def tune_bias(probs, y, num_classes, grid=np.linspace(-1.5, 1.5, 31), sweeps=3):
+    """Per-class offsets b on the log-probabilities so that argmax(log p + b) maximizes weighted F1 on (probs, y).
+    Coordinate ascent from b = 0. Fit on predictions of images the model did not train on (val / out-of-fold) and
+    check on others (holdout): 10 offsets on a few hundred images can overfit."""
+    b, best = np.zeros(num_classes), f1_scores(y, apply_bias(probs, np.zeros(num_classes)), num_classes)[0]
+    for _ in range(sweeps):
+        for c in range(num_classes):
+            for v in grid:
+                t = b.copy(); t[c] = v
+                s = f1_scores(y, apply_bias(probs, t), num_classes)[0]
+                if s > best + 1e-9: best, b = s, t
+    return b
+
+
+def apply_bias(probs, b):
+    """Predicted labels: argmax of log-probabilities + per-class offsets (tune_bias)."""
+    return (np.log(np.clip(probs, 1e-9, 1)) + b).argmax(1)
+
+
+def test_like(dataset, device):
+    """Mask of the labelled images closest to the test set: not sabotaged and less noisy than half of test
+    (after ungain, train noise lies inside test's range but test has far more clean images). ~19% of val."""
+    nz = torch.cat([noise_level(x.to(device).float() / 255).cpu() for x in dataset.images.split(256)]).numpy()
+    return ~dataset.gained & (nz <= TEST_NOISE_P50)
+
+
+def prob_table(ids, probs, **cols):
+    """DataFrame: id, extra columns, prob_0..prob_{C-1}."""
+    df = pd.DataFrame(probs, columns=[f"prob_{c}" for c in range(probs.shape[1])])
+    return pd.concat([pd.DataFrame({"id": ids, **cols}), df], axis=1)
+
+
+def autocast(device, amp):
+    return torch.autocast(device_type=torch.device(device).type, dtype=torch.bfloat16, enabled=amp)
+
+
+def run_epoch(model, loader, loss_fn, device, optimizer=None, gpu_aug=None, amp=False, desc="", ema=None):
+    """One pass. Trains if optimizer is given (and updates the ema model after every step), else evaluates.
+    Returns (mean loss, weighted F1, per-class F1); in training they are measured on augmented images in train mode."""
+    train = optimizer is not None
+    model.train(train)
+    total, preds, targets = 0.0, [], []
+    bar = tqdm(loader, desc=desc, leave=False, dynamic_ncols=True)
+    with torch.set_grad_enabled(train):
+        for x, y in bar:
+            x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+            if gpu_aug is not None: x = gpu_aug(x, train, y)
+            y_a, y_b, lam = y, y, 1.0
+            if train and gpu_aug is not None: x, y_a, y_b, lam = gpu_aug.mix(x, y)
+            with autocast(device, amp):
+                logits = model(x)
+                loss = lam * loss_fn(logits.float(), y_a) + (1 - lam) * loss_fn(logits.float(), y_b)
+            if train:
+                optimizer.zero_grad(set_to_none=True); loss.backward(); optimizer.step()
+                if ema is not None: ema.update_parameters(model)
+            total += loss.item() * len(y)
+            bar.set_postfix(loss=f"{loss.item():.3f}")
+            preds.append(logits.argmax(1).cpu()); targets.append(y.cpu())
+    preds, targets = torch.cat(preds).numpy(), torch.cat(targets).numpy()
+    weighted, per_class, _ = f1_scores(targets, preds, logits.shape[1])
+    return total / len(targets), weighted, per_class
+
+
+def lr_factor(cfg: Config):
+    """Cosine schedule, lr multiplier per epoch: linear warmup over warmup_epochs, then cosine to ~0 at the end."""
+    w, n = cfg.warmup_epochs, cfg.epochs
+    return lambda e: (e + 1) / w if e < w else 0.5 * (1 + math.cos(math.pi * (e - w) / max(n - w, 1)))
+
+
+def make_scheduler(opt, cfg: Config):
+    if cfg.scheduler == "cosine":
+        return torch.optim.lr_scheduler.LambdaLR(opt, lr_factor(cfg))
+    assert cfg.scheduler == "plateau", f"unknown scheduler {cfg.scheduler!r}"
+    return torch.optim.lr_scheduler.ReduceLROnPlateau(opt, "max", factor=cfg.plateau_factor, threshold=1e-3,
+                                                      patience=cfg.plateau_patience, threshold_mode="abs")
+
+
+def make_optimizer(model, cfg: Config):
+    """AdamW; weight decay only on conv/linear weights (decaying BatchNorm scales and biases only shrinks them)."""
+    params = [p for p in model.parameters() if p.requires_grad]
+    return torch.optim.AdamW([{"params": [p for p in params if p.ndim > 1], "weight_decay": cfg.weight_decay},
+                              {"params": [p for p in params if p.ndim <= 1], "weight_decay": 0.0}], lr=cfg.lr)
+
+
+def fit(model, train_loader, val_loader, cfg: Config, gpu_aug=None, ckpt="model.pt", on_epoch=None, lr_plan=None):
+    """Train and keep the FINAL weights (the EMA weights if cfg.ema); no best-epoch pick.
+    plateau: val F1 drives the lr drops and the stop (after the last drop); cosine: runs all cfg.epochs.
+    lr_plan: the lr of every epoch (a finished run's history.csv "lr"), replayed as is for len(lr_plan) epochs
+    instead of the scheduler (predict_test.py: the same run retrained on all the data); val_loader may be None.
+    on_epoch(history DataFrame) is called after every epoch (e.g. save csv / plots while training)."""
+    model.to(cfg.device)
+    w = class_weights(train_loader.dataset.labels, cfg.num_classes, cfg.class_weighting).to(cfg.device)
+    loss_fn = nn.CrossEntropyLoss(weight=w, label_smoothing=cfg.label_smoothing)  # PLACEHOLDER: focal / CE + soft-F1
+    opt = make_optimizer(model, cfg)
+    sched, plateau = make_scheduler(opt, cfg), cfg.scheduler == "plateau"   # PLACEHOLDER: OneCycle
+    ema = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(cfg.ema), use_buffers=True) if cfg.ema > 0 else None
+    scored = model if ema is None else ema.module   # the weights that will be kept
+    assert val_loader is not None or lr_plan is not None or not plateau, "plateau needs val (or an lr_plan to replay)"
+    best, hist = -1.0, []
+    n_epochs = cfg.epochs if lr_plan is None else len(lr_plan)
+    for ep in range(n_epochs):
+        if lr_plan is not None:                     # replay: the scheduler is not used
+            for g in opt.param_groups: g["lr"] = float(lr_plan[ep])
+        elif plateau and ep < cfg.warmup_epochs:    # warmup by hand: ReduceLROnPlateau only lowers the lr
+            for g in opt.param_groups: g["lr"] = cfg.lr * (ep + 1) / cfg.warmup_epochs
+        tag = f"ep {ep + 1}/{n_epochs}"
+        tr_loss, tr_m, _ = run_epoch(model, train_loader, loss_fn, cfg.device, opt, gpu_aug, cfg.amp, f"{tag} train", ema)
+        lr = opt.param_groups[0]["lr"]          # lr used in this epoch
+        row, msg = dict(epoch=ep + 1, train_loss=tr_loss, train_f1=tr_m), f"ep {ep + 1:3d}  train loss/F1 {tr_loss:.3f}/{tr_m:.3f}"
+        if val_loader is not None:
+            va_loss, va_m, va_c = run_epoch(scored, val_loader, loss_fn, cfg.device, None, gpu_aug, cfg.amp, f"{tag} val")
+            row |= dict(val_loss=va_loss, val_f1=va_m)
+            msg += f"  val {va_loss:.3f}/{va_m:.3f}"
+        if lr_plan is None:
+            if not plateau: sched.step()
+            elif ep >= cfg.warmup_epochs: sched.step(va_m)
+        hist.append(row | dict(lr=lr) | ({f"val_f1_c{c}": float(f) for c, f in enumerate(va_c)}   # per class: plot_run
+                                         if val_loader is not None else {}))
+        tqdm.write(msg + f"  lr {lr:.1e}" + ("  *best" if val_loader is not None and va_m > best else ""))
+        if val_loader is not None: best = max(best, va_m)
+        if on_epoch is not None: on_epoch(pd.DataFrame(hist))
+        if lr_plan is None and plateau and opt.param_groups[0]["lr"] < cfg.lr * cfg.min_lr_factor:
+            break                               # the last plateau is over: more epochs would not help
+    if ema is not None: model.load_state_dict(ema.module.state_dict())
+    torch.save(model.state_dict(), ckpt + ".tmp")   # then renamed: model.pt only ever exists complete, so a folder
+    os.replace(ckpt + ".tmp", ckpt)                  # with model.pt = a run whose training ended (train_once resumes)
+    return model, pd.DataFrame(hist)
+
+
+# DataLoader
+class GalaxyDataset(Dataset):
+    """Holds uint8 images in memory; returns (uint8 image, label). Normalization/augs run on GPU in batches.
+    ids / gained (sabotage flags, train only) are metadata, not returned."""
+
+    def __init__(self, images, labels=None, ids=None, gained=None):
+        self.images, self.labels, self.ids, self.gained = images, labels, ids, gained
+
+    def __len__(self):
+        return len(self.images)
+
+    def __getitem__(self, i):
+        return self.images[i], (-1 if self.labels is None else int(self.labels[i]))
+
+
+# DataLoader helpers
+def gain_pass(images, device, undo, batch=256):
+    """uint8 (N,3,H,W) -> (images, gained flags (N,) bool): gained = sky above the gate (sabotage.estimate_gain);
+    undo: divide the gain out (sabotage.ungain), back to uint8."""
+    out, flags = [], []
+    for x in images.split(batch):
+        x = x.to(device).float() / 255
+        g = estimate_gain(x)
+        flags.append((g > 1).cpu())
+        if undo: out.append((ungain(x, g) * 255).round().byte().cpu())
+    return (torch.cat(out) if undo else images), torch.cat(flags).numpy()
+
+
+def load_processed(cfg: Config):
+    """The cleaned train set -> (train.csv DataFrame + 'gained' column, (N,3,H,W) uint8 images), rows aligned."""
+    csv, folder = os.path.join(cfg.data_dir, "train.csv"), os.path.join(cfg.data_dir, "train")
+    assert os.path.exists(csv), f"{csv} missing: run clean_dataset.ipynb, then scripts/copy_clean.py"
+    df = pd.read_csv(csv)
+    images, df["gained"] = gain_pass(load_images(df["id"], folder), cfg.device, cfg.ungain)
+    return df, images
+
+
+def to_loader(images, labels, cfg: Config, shuffle, ids=None, gained=None, drop_last=False):
+    return DataLoader(GalaxyDataset(images, labels, ids, gained), batch_size=cfg.batch_size, shuffle=shuffle,
+                      num_workers=cfg.num_workers, pin_memory=True, drop_last=drop_last)
+
+
+def make_loaders(cfg: Config):
+    """Processed train set -> split -> (train, val, holdout) loaders. Images are read from disk once."""
+    df, images = load_processed(cfg)
+    tr, va, ho = split(df, cfg.val_frac, cfg.holdout_frac, cfg.split_seed, cfg.fold, cfg.n_folds)
+    pos = pd.Series(range(len(df)), index=df["id"])
+    take = lambda d, shuffle: to_loader(images[torch.tensor(pos[d["id"]].values)], d["label"].to_numpy(),
+                                        cfg, shuffle, ids=d["id"].tolist(), gained=d["gained"].to_numpy())
+    return take(tr, True), take(va, False), take(ho, False)
+
+
+def make_test_loader(cfg: Config):
+    """Unlabelled test set -> (ids, loader), in sorted id order."""
+    ids = sorted(f[:-4] for f in os.listdir(cfg.test_dir) if f.endswith(".png"))
+    return ids, to_loader(load_images(ids, cfg.test_dir), None, cfg, False, ids=ids)
+
+
+def dihedral(x):
+    """The 8 rot90/flip versions of a (B,C,H,W) batch (galaxies have no orientation)."""
+    for k in range(4):
+        r = torch.rot90(x, k, (2, 3))
+        yield r; yield r.flip(3)
+
+
+@torch.no_grad()
+def predict(model, loader, gpu_aug, device, amp=False, tta=False):
+    """Softmax probabilities (N, C) for a loader, in loader order (eval mode, no random augmentation).
+    tta: average the softmax over the 8 rot90/flips (8x slower, exact symmetries: no interpolation)."""
+    assert not isinstance(loader.sampler, RandomSampler), "predict needs an unshuffled loader (rows = labels order)"
+    model.eval().to(device)
+    out = []
+    with autocast(device, amp):
+        for x, _ in tqdm(loader, desc="predict" + (" (TTA x8)" if tta else ""), leave=False):
+            x = gpu_aug(x.to(device), False)
+            views = dihedral(x) if tta else [x]
+            out.append(torch.stack([model(v).float().softmax(1) for v in views]).mean(0).cpu())
+    return torch.cat(out).numpy()
+
+
+if __name__ == "__main__":
+    cfg = Config(num_workers=0)
+    tr, va, ho = make_loaders(cfg)
+    ids = [set(l.dataset.ids) for l in (tr, va, ho)]
+    assert not (ids[0] & ids[1] or ids[0] & ids[2] or ids[1] & ids[2]), "splits overlap"
+    x, _ = next(iter(tr))
+    print(f"train {len(ids[0])}  val {len(ids[1])}  holdout {len(ids[2])}  batch {tuple(x.shape)} {x.dtype}")
+    print(f"gained (sabotage) share per split: {[round(float(l.dataset.gained.mean()), 3) for l in (tr, va, ho)]}"
+          f"  (ungain at load: {cfg.ungain})")
+    print(f"GalaxyCNN{cfg.channels}: {count_params(GalaxyCNN(cfg)):,} params")

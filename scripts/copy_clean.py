@@ -9,15 +9,16 @@ Input:
 Images are copied from dataset_original/train/ (never modified). train/ is emptied first, so the
 folder always matches cleaning.csv.
 
-Run:  python copy_clean.py
+Run:  python scripts/copy_clean.py
 """
 import os
 import shutil
 
 import pandas as pd
 
-ORIG_DIR = "dataset_original"
-OUT_DIR = "dataset_processed"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (scripts/ is one level down)
+ORIG_DIR = os.path.join(ROOT, "dataset_original")
+OUT_DIR = os.path.join(ROOT, "dataset_processed")
 IMG_DIR = f"{OUT_DIR}/train"
 LABEL_CSV = f"{OUT_DIR}/label_review.csv"
 
