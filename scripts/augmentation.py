@@ -28,14 +28,14 @@ class AugConfig:
     flip_p: float = 1.0                    # one of the 8 exact rot90/flips (lossless; the TTA views)
     rot_p: float = 0.5                     # extra free angle, corners filled with the image's sky
     rot_deg: float = 45.0                  # +-45 is enough on top of the rot90s
-    crop_p: float = 0.0                    # PLACEHOLDER: 0.5 with crop_scale (0.8, 1.0); square crop = zoom only
+    crop_p: float = 0.5                    # square crop of 80-100% of the area, back to 256 = zoom only
     crop_scale: tuple = (0.8, 1.0)
     # photometric (findings §2c: test skies spread 21-43/255, train sits at 33; 8% of test is soft, noise ~0.006)
     sky_p: float = 0.5                     # additive shift: the sky lands uniformly in sky_range
     sky_range: tuple = (20.0, 45.0)        # target sky level, 0-255 units (test 5-95%: 21-43)
     blur_p: float = 0.1                    # ~ share of the soft test group
     blur_sigma: tuple = (0.5, 1.0)         # sigma 0.75 turns train noise (0.021) into the soft group's (0.006)
-    jitter_p: float = 0.0                  # PLACEHOLDER: small brightness/contrast jitter
+    jitter_p: float = 0.5                  # small brightness/contrast jitter
     brightness: float = 0.1
     contrast: float = 0.1
     # mixed labels (MixUp): x = l*x1 + (1-l)*x2, loss = l*CE(y1) + (1-l)*CE(y2), one l ~ Beta(a, a) per batch

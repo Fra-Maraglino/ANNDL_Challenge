@@ -39,7 +39,8 @@ import torch
 
 from augmentation import STRESS, AugConfig, GalaxyAugment, gain_balance_p
 from classifier_model import (ROOT, Config, GalaxyCNN, apply_bias, count_params, evaluate, f1_scores, fit, from_dict,
-                              make_loaders, predict, prob_table, seed_everything, test_like, to_loader, tune_bias)
+                              from_saved, make_loaders, predict, prob_table, seed_everything, test_like, to_loader,
+                              tune_bias)
 from plot_run import plot_curves, plot_run
 
 RUNS_DIR = os.path.join(ROOT, "runs")
@@ -85,7 +86,7 @@ def check_config(run_dir, cfg, acfg):
 def load_config(run_dir):
     """(Config, AugConfig) of a run folder's config.json (machine fields: this machine's defaults)."""
     with open(os.path.join(run_dir, "config.json")) as f: c = json.load(f)
-    return from_dict(Config, c["config"]), from_dict(AugConfig, c["aug_config"])
+    return from_saved(Config, c["config"]), from_saved(AugConfig, c["aug_config"])
 
 
 def git_info():

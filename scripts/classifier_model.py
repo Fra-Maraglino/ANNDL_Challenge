@@ -14,7 +14,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from sklearn.model_selection import StratifiedKFold
-from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
+from torch.optim.swa_utils import AveragedModel
 from torch.utils.data import DataLoader, Dataset, RandomSampler
 from torchvision.io import read_image
 from tqdm import tqdm
@@ -22,10 +22,8 @@ from tqdm import tqdm
 from sabotage import estimate_gain, noise_level, ungain
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (scripts/ is one level down)
-# cuDNN times its conv algorithms once per input shape and keeps the fastest (inputs are always 256x256).
-# Same convolution, only the summation order differs (like any GPU run); precision is a separate switch
-# (convs run in TF32 either way: torch.backends.cudnn.conv.fp32_precision). Not a Config field: no result change.
-torch.backends.cudnn.benchmark = True
+# torch.backends.cudnn.benchmark stays OFF (default): measured 2026-12-02 on the baseline, on vs off: same val F1
+# (0 of 703 argmax changed), no speed gain (16.7 vs 16.4 s per train epoch, +10 s autotuning) and +1.2 GB peak memory
 TEST_NOISE_P50 = 0.0174   # median sabotage.noise_level of the test set (findings §2c): test is cleaner than train
 
 
@@ -38,22 +36,27 @@ class Config:
                                          # test is never touched: its bright skies are natural (noise not amplified)
     num_classes: int = 10
     channels: tuple = (32, 64, 128, 256, 512, 512)  # one conv block per entry
-    dropout: float = 0.3
-    batch_size: int = 64
+    pool: str = "avgmax"                 # global pooling: "avg" | "avgmax" (avg and max concatenated: 2x features)
+    dropout: float = 0.2
+    batch_size: int = 64                 # locked (2026-12-02): 64 peaks at 5.4 GB, 128 is out of memory on 8 GB
     tta: bool = True                     # predict(): average softmax over the 8 rot90/flips (training/val curves: off)
     amp: bool = False                    # bfloat16 autocast: ~half the memory, faster; F1 not proven equal -> ablate before using
-    epochs: int = 150                    # upper bound; "plateau" stops earlier, after its last lr drop
+    epochs: int = 200                    # upper bound; "plateau" stops earlier, after its last lr drop
     warmup_epochs: int = 3               # linear lr warmup
-    lr: float = 2e-3                     # start high: the plateau scheduler brings it down when val stalls
-    scheduler: str = "plateau"           # "plateau": lr x plateau_factor when val F1 has not improved for more than
-                                         #   plateau_patience epochs; stop once lr < lr * min_lr_factor
-                                         # "cosine": to ~0 at epoch `epochs`
+    lr: float = 4e-3                     # start high: the plateau scheduler brings it down when val stalls
+    scheduler: str = "plateau"           # "plateau": lr x plateau_factor when val F1 has not beaten its best by more
+                                         #   than plateau_threshold for more than plateau_patience epochs; stop once
+                                         #   lr < lr * min_lr_factor.   "cosine": to ~0 at epoch `epochs`
     plateau_patience: int = 8
     plateau_factor: float = 0.3
-    min_lr_factor: float = 0.01          # 0.3^4 < 0.01: four lr drops, then stop
-    weight_decay: float = 1e-4           # AdamW, conv/linear weights only (not BatchNorm weights, not biases)
-    ema: float = 0.0                     # EMA of the weights, decay per step (e.g. 0.998); 0 = off -> ablation
-    label_smoothing: float = 0.0         # PLACEHOLDER: 0.1 if labels are noisy
+    plateau_threshold: float = 1e-3      # absolute val F1 gain that counts as progress; one val image ~ 0.0014, so
+                                         # 1e-3 = any new best (runs up to 20261203-002218_run0 used 1e-3)
+    min_lr_factor: float = 5e-4          # stop once lr < lr * 5e-4 (2e-6 at lr 4e-3): 0.3^7 < 5e-4, seven drops; the
+                                         # last lr used is 4e-3 * 0.3^6 = 2.9e-6 (epochs is the cap if the drops come late)
+    weight_decay: float = 1e-2           # AdamW, conv/linear weights only (not BatchNorm weights, not biases)
+    ema: float = 0.998                   # EMA of the weights, final decay per step (~500 steps = ~13 epochs), warmed
+                                         # up as min(ema, (1+t)/(10+t)) at step t (ema_avg); 0 = off
+    label_smoothing: float = 0.1         # labels are noisy (2v3, 5v6 conflicts in the duplicate buckets)
     class_weighting: str = "sqrt"        # PLACEHOLDER: "sqrt" | "inverse" | "none"; metric is weighted F1, so ablate vs "none"
     val_frac: float = 0.2                # 70/20/10 split of the processed set: train / val / holdout
     holdout_frac: float = 0.1            # local test: scored once per run, never used for any choice
@@ -68,6 +71,16 @@ class Config:
 def from_dict(cls, d):
     """Config/AugConfig from a dict (flags or run.json): lists back to tuples, unknown keys rejected."""
     return cls(**{k: tuple(v) if isinstance(v, list) else v for k, v in d.items()})
+
+
+# fields added after runs were saved -> the value those older runs were trained with (NOT today's default):
+# a saved run must be rebuilt as it was trained (pool: "avg" until 2026-12-03, then the default became "avgmax")
+LEGACY = {"pool": "avg"}
+
+
+def from_saved(cls, d):
+    """Config/AugConfig of a SAVED run (run.json / config.json): fields the run predates get their LEGACY value."""
+    return from_dict(cls, {**{k: v for k, v in LEGACY.items() if k in cls.__dataclass_fields__}, **d})
 
 
 def seed_everything(seed):
@@ -112,12 +125,17 @@ class GalaxyCNN(nn.Module):
         super().__init__()
         chans = (3, *cfg.channels)
         self.features = nn.Sequential(*[conv_block(a, b) for a, b in zip(chans, chans[1:])])
-        self.head = nn.Sequential(nn.Flatten(), nn.Dropout(cfg.dropout), nn.Linear(chans[-1], cfg.num_classes))
+        assert cfg.pool in ("avg", "avgmax"), f"unknown pool {cfg.pool!r}"
+        self.pool = cfg.pool
+        n_feat = chans[-1] * (2 if cfg.pool == "avgmax" else 1)
+        self.head = nn.Sequential(nn.Flatten(), nn.Dropout(cfg.dropout), nn.Linear(n_feat, cfg.num_classes))
 
     def forward(self, x):                       # x: (B,3,H,W) float, normalized
         x = self.features(x)
-        x = F.adaptive_avg_pool2d(x, 1)          # PLACEHOLDER: avg vs avg+max pooling
-        return self.head(x)
+        p = F.adaptive_avg_pool2d(x, 1)          # avg: how much of each feature overall
+        if self.pool == "avgmax":                # + max: its strongest single spot (small bars, cores, companions)
+            p = torch.cat([p, F.adaptive_max_pool2d(x, 1)], 1)
+        return self.head(p)
 
 
 # class helpers and functions
@@ -219,7 +237,8 @@ def make_scheduler(opt, cfg: Config):
     if cfg.scheduler == "cosine":
         return torch.optim.lr_scheduler.LambdaLR(opt, lr_factor(cfg))
     assert cfg.scheduler == "plateau", f"unknown scheduler {cfg.scheduler!r}"
-    return torch.optim.lr_scheduler.ReduceLROnPlateau(opt, "max", factor=cfg.plateau_factor, threshold=1e-3,
+    return torch.optim.lr_scheduler.ReduceLROnPlateau(opt, "max", factor=cfg.plateau_factor,
+                                                      threshold=cfg.plateau_threshold,
                                                       patience=cfg.plateau_patience, threshold_mode="abs")
 
 
@@ -228,6 +247,19 @@ def make_optimizer(model, cfg: Config):
     params = [p for p in model.parameters() if p.requires_grad]
     return torch.optim.AdamW([{"params": [p for p in params if p.ndim > 1], "weight_decay": cfg.weight_decay},
                               {"params": [p for p in params if p.ndim <= 1], "weight_decay": 0.0}], lr=cfg.lr)
+
+
+def ema_avg(decay):
+    """multi_avg_fn for AveragedModel: EMA whose decay warms up as min(decay, (1 + t) / (10 + t)) at update t
+    (TensorFlow's num_updates rule). A fixed 0.998 from step 1 keeps 46% of the near-random step-1 weights after
+    10 epochs: the averaged model is broken early, val ~0.015, and the plateau drops the lr for nothing (run
+    20261203-001143). Warmed up, the window is ~1 epoch at epoch 10, ~6 at epoch 50, the full decay from ~epoch 115."""
+    def update(avg, cur, n):
+        d = min(decay, (1 + float(n)) / (10 + float(n)))
+        for a, c in zip(avg, cur):
+            if a.is_floating_point(): a.lerp_(c, 1 - d)
+            else: a.copy_(c)                    # integer buffers (BatchNorm num_batches_tracked): just follow
+    return update
 
 
 def fit(model, train_loader, val_loader, cfg: Config, gpu_aug=None, ckpt="model.pt", on_epoch=None, lr_plan=None):
@@ -241,7 +273,7 @@ def fit(model, train_loader, val_loader, cfg: Config, gpu_aug=None, ckpt="model.
     loss_fn = nn.CrossEntropyLoss(weight=w, label_smoothing=cfg.label_smoothing)  # PLACEHOLDER: focal / CE + soft-F1
     opt = make_optimizer(model, cfg)
     sched, plateau = make_scheduler(opt, cfg), cfg.scheduler == "plateau"   # PLACEHOLDER: OneCycle
-    ema = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(cfg.ema), use_buffers=True) if cfg.ema > 0 else None
+    ema = AveragedModel(model, multi_avg_fn=ema_avg(cfg.ema), use_buffers=True) if cfg.ema > 0 else None
     scored = model if ema is None else ema.module   # the weights that will be kept
     assert val_loader is not None or lr_plan is not None or not plateau, "plateau needs val (or an lr_plan to replay)"
     best, hist = -1.0, []
