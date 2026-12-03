@@ -30,7 +30,7 @@ TEST_NOISE_P50 = 0.0174   # median sabotage.noise_level of the test set (finding
 # helpers
 @dataclass
 class Config:
-    data_dir: str = os.path.join(ROOT, "dataset_processed")    # cleaned train set: train.csv + train/
+    data_dir: str = os.path.join(ROOT, "dataset_processed")    # cleaned train set: labels.csv + train/
     test_dir: str = os.path.join(ROOT, "dataset_original", "test")  # read-only
     ungain: bool = True                  # divide the sabotage gain out of the train images at load (findings §2b);
                                          # test is never touched: its bright skies are natural (noise not amplified)
@@ -42,8 +42,9 @@ class Config:
     tta: bool = True                     # predict(): average softmax over the 8 rot90/flips (training/val curves: off)
     amp: bool = False                    # bfloat16 autocast: ~half the memory, faster; F1 not proven equal -> ablate before using
     epochs: int = 200                    # upper bound; "plateau" stops earlier, after its last lr drop
+                                         # (run0, best LB 0.7801: 150, reached the cap)
     warmup_epochs: int = 3               # linear lr warmup
-    lr: float = 4e-3                     # start high: the plateau scheduler brings it down when val stalls
+    lr: float = 2e-3                     # run0 (best LB); 4e-3 and 4e-2 scored lower (docs/experiments.txt section 1)
     scheduler: str = "plateau"           # "plateau": lr x plateau_factor when val F1 has not beaten its best by more
                                          #   than plateau_threshold for more than plateau_patience epochs; stop once
                                          #   lr < lr * min_lr_factor.   "cosine": to ~0 at epoch `epochs`
@@ -51,8 +52,8 @@ class Config:
     plateau_factor: float = 0.3
     plateau_threshold: float = 1e-3      # absolute val F1 gain that counts as progress; one val image ~ 0.0014, so
                                          # 1e-3 = any new best (runs up to 20261203-002218_run0 used 1e-3)
-    min_lr_factor: float = 5e-4          # stop once lr < lr * 5e-4 (2e-6 at lr 4e-3): 0.3^7 < 5e-4, seven drops; the
-                                         # last lr used is 4e-3 * 0.3^6 = 2.9e-6 (epochs is the cap if the drops come late)
+    min_lr_factor: float = 5e-4          # stop once lr < lr * 5e-4 (1e-6 at lr 2e-3): 0.3^7 < 5e-4, seven drops; the
+                                         # last lr used is 2e-3 * 0.3^6 = 1.5e-6 (epochs is the cap if the drops come late)
     weight_decay: float = 1e-2           # AdamW, conv/linear weights only (not BatchNorm weights, not biases)
     ema: float = 0.998                   # EMA of the weights, final decay per step (~500 steps = ~13 epochs), warmed
                                          # up as min(ema, (1+t)/(10+t)) at step t (ema_avg); 0 = off
@@ -336,8 +337,8 @@ def gain_pass(images, device, undo, batch=256):
 
 
 def load_processed(cfg: Config):
-    """The cleaned train set -> (train.csv DataFrame + 'gained' column, (N,3,H,W) uint8 images), rows aligned."""
-    csv, folder = os.path.join(cfg.data_dir, "train.csv"), os.path.join(cfg.data_dir, "train")
+    """The cleaned train set -> (labels.csv DataFrame + 'gained' column, (N,3,H,W) uint8 images), rows aligned."""
+    csv, folder = os.path.join(cfg.data_dir, "labels.csv"), os.path.join(cfg.data_dir, "train")
     assert os.path.exists(csv), f"{csv} missing: run clean_dataset.ipynb, then scripts/copy_clean.py"
     df = pd.read_csv(csv)
     images, df["gained"] = gain_pass(load_images(df["id"], folder), cfg.device, cfg.ungain)

@@ -1,0 +1,94 @@
+#!/bin/bash
+#PBS -N anndl_ft
+#PBS -q gpu
+#PBS -l select=1:ncpus=8:ngpus=1:mem=32gb
+#PBS -l walltime=06:00:00
+#PBS -j oe
+
+# Fine-tune of a pretrained backbone (scripts/finetune.py) on the cluster, in the style of the SNN jobs: venv from
+# /work, data read in place, a guard on what is already done, and a self-resubmit for what is left.
+# What it does, each part only if not done yet (same TAG = same experiment):
+#   train on the 70/20/10 split -> runs/<time>_$TAG/run.json, then retrain on all + test submission
+#   -> runs/<time>_$TAG/full/submission.csv   (finetune.py --full)
+# Training and the retrain save their state after every epoch: python is stopped ~10 min before the walltime, the
+# job submits itself again, and the next job continues from the last finished epoch (finetune.py --resume). It
+# resubmits only if this job made progress (no endless loop on a crash). A new experiment = a new TAG.
+# Resources: 1 GPU (rules), 8 cpus (4 DataLoader workers + main: the images are in memory, augmentation runs on
+# the GPU), 32 GB RAM (train + test images ~4 GB). Bigger requests only wait longer in the queue.
+# submit:   qsub /work/<user>/anndl/challenge/scripts/finetune.pbs
+# watch:    qstat -u $USER;   tail -f /work/<user>/anndl/challenge/runs/<TAG>.log
+
+# 1. the experiment
+TAG=dinov3_b
+ARGS="--backbone vit_base_patch16_dinov3.lvd1689m --lr 5e-5 --grad_checkpointing"   # any FTConfig /
+                                     # FTAugConfig flag; fixed for the whole experiment (resume checks it)
+RETRAIN="--retrain-epochs 70"        # retrain on all: replay only the first N epochs of the run's lr plan
+                                     # (empty = all). dinov3_b: epochs 71-105 ran at lr <= 1.35e-6, no change
+
+# 2. paths (everything in /work: /home is nearly full)
+ME=$(whoami)
+REPO=${REPO:-/work/$ME/anndl/challenge}      # scripts/, dataset_processed/, dataset_original/{test,sample_submission.csv}
+VENV=${VENV:-/work/$ME/anndl/venv}
+WALL=$((6 * 3600))                           # = the walltime above, in seconds
+export HF_HOME=/work/$ME/anndl/cache/huggingface   # pretrained weights (timm), downloaded once
+export TORCH_HOME=/work/$ME/anndl/cache/torch
+export MPLCONFIGDIR=/work/$ME/anndl/cache/matplotlib
+export TQDM_DISABLE=1 PYTHONUNBUFFERED=1     # no progress bars in the log; the per-epoch lines still print
+export OMP_NUM_THREADS=${NCPUS:-8}
+
+cd "$REPO" || { echo "no $REPO"; exit 1; }
+mkdir -p runs
+LOG=$REPO/runs/$TAG.log
+say() { echo "[$(date '+%m-%d %H:%M')] $*" | tee -a "$LOG"; }
+source "$VENV/bin/activate" || { say "no venv at $VENV"; exit 1; }
+
+say "job ${PBS_JOBID:-local} on $(uname -n): $TAG ($ARGS)"
+# GPUs are shared on the node (speed test 2026-12-03: another job held 12 GB of GPU 0, ours ran out of memory).
+# If PBS did not restrict the job to its GPU, torch would take GPU 0 whatever is on it -> take the freest one.
+nvidia-smi --query-gpu=index,name,memory.used,memory.total --format=csv,noheader | tee -a "$LOG"
+if [ -z "$CUDA_VISIBLE_DEVICES" ]; then
+    export CUDA_VISIBLE_DEVICES=$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits \
+                                  | sort -t, -k2 -nr | head -1 | cut -d, -f1)
+fi
+say "CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True   # less fragmentation: same numbers, fewer false OOMs
+python -c "import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)" \
+    || { say "no GPU visible to torch: stop (it would train on the CPU)"; exit 1; }
+
+latest_run() { ls -d runs/*_"$TAG" 2>/dev/null | tail -1; }
+progress() {     # what is done so far: epochs of the training and of the retrain, files written
+    for f in "$1/history.csv" "$1/full/history.csv"; do [ -f "$f" ] && echo $(( $(wc -l < "$f") - 1 )) || echo 0; done
+    ls "$1/run.json" "$1/full/model.pt" "$1/full/submission.csv" 2>/dev/null
+}
+
+# 3. run (or continue) the experiment, stopping python 10 min before the walltime
+RUN=$(latest_run)
+BEFORE=$(progress "$RUN")
+LEFT=$((WALL - SECONDS - 600))
+if [ -n "$RUN" ] && [ -f "$RUN/full/submission.csv" ]; then
+    say "already done: $RUN/full/submission.csv"; exit 0
+elif [ -z "$RUN" ]; then
+    say "new run: training, then retrain on all + submission ($((LEFT / 60)) min in this job)"
+    timeout --kill-after=60 $LEFT python scripts/finetune.py --tag "$TAG" $ARGS --full $RETRAIN >> "$LOG" 2>&1
+elif [ ! -f "$RUN/run.json" ]; then
+    say "continuing the training of $RUN ($((LEFT / 60)) min in this job)"
+    timeout --kill-after=60 $LEFT python scripts/finetune.py --resume "$RUN" --tag "$TAG" --full $RETRAIN >> "$LOG" 2>&1
+else
+    say "continuing the retrain on all + submission of $RUN ($((LEFT / 60)) min in this job)"
+    timeout --kill-after=60 $LEFT python scripts/finetune.py --predict "$RUN" $RETRAIN >> "$LOG" 2>&1
+fi
+RC=$?
+RUN=$(latest_run)
+
+# 4. done, out of time (resubmit), or failed
+if [ $RC -eq 0 ] && [ -f "$RUN/full/submission.csv" ]; then
+    say "done: $RUN/full/submission.csv"
+elif [ $RC -eq 124 ] || [ $RC -eq 137 ]; then
+    if [ "$(progress "$RUN")" = "$BEFORE" ]; then
+        say "stopped at the walltime WITHOUT progress: not resubmitting, see $LOG"; exit 1
+    fi
+    say "stopped before the walltime (epochs done, training/retrain: $(progress "$RUN" | head -2 | paste -sd/)): resubmitting"
+    qsub "$REPO/scripts/finetune.pbs" || say "resubmit failed: run  qsub $REPO/scripts/finetune.pbs  by hand"
+else
+    say "FAILED (exit $RC), see $LOG"; exit 1
+fi

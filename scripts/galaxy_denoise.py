@@ -177,13 +177,13 @@ def batches(paths, size=BATCH):
 
 
 def find_pairs(min_r2=0.95):
-    """Clean/noisy duplicate pairs: every noisier copy (cleaning.csv bucket > 0) matched to its most
-    similar kept image (32x32 thumbnail cosine), then a per-channel fit noisy ~ g * clean + l on
-    unclipped pixels. Keeps pixel-aligned pairs (fit R^2 > min_r2; drops zoomed / colour-swapped copies).
+    """Clean/noisy duplicate pairs: every train image left out of labels.csv matched to its most similar
+    kept image (32x32 thumbnail cosine), then a per-channel fit noisy ~ g * clean + l on unclipped pixels.
+    Keeps pixel-aligned pairs (fit R^2 > min_r2): the dropped noisier copies; aliens, anomalies and zoomed /
+    colour-swapped copies fail the fit.
     Returns a DataFrame: noisy, clean, sim, g, l, r2, sd (residual std per channel)."""
-    flags = pd.read_csv(f"{OUT_DIR}/cleaning.csv")
-    noisy = flags.loc[flags["bucket"] > 0, "id"].tolist()
-    pool = flags.loc[(flags["bucket"] == 0) & (flags["aliens"] == 0) & (flags["anomaly"] == 0), "id"].tolist()
+    pool = pd.read_csv(f"{OUT_DIR}/labels.csv")["id"].tolist()
+    noisy = [i for i in pd.read_csv(f"{ORIG_DIR}/train.csv")["id"] if i not in set(pool)]
     path = lambda i: f"{ORIG_DIR}/train/{i}.png"
 
     def thumbs(ids):
@@ -269,7 +269,7 @@ def cmd_pairs(args):
 
 def cmd_dist(args):
     """noise / sky distribution of train (kept) and test, raw and after each cleaner."""
-    train = [f"{OUT_DIR}/train/{i}.png" for i in pd.read_csv(f"{OUT_DIR}/train.csv")["id"]]
+    train = [f"{OUT_DIR}/train/{i}.png" for i in pd.read_csv(f"{OUT_DIR}/labels.csv")["id"]]
     test = sorted(f"{ORIG_DIR}/test/{f}" for f in os.listdir(f"{ORIG_DIR}/test") if f.endswith(".png"))
     test = list(np.random.default_rng(0).choice(test, min(args.n_test, len(test)), replace=False))
     cleaners = {"raw": lambda x: x, "ungain": ungain}
@@ -314,7 +314,7 @@ def cmd_show(args):
     # the most sensitive to the denoise; class 4 (compact, 2801 px^2) for comparison
     halo_classes, compare_class = [1, 5, 6], 4
 
-    df = pd.read_csv(f"{OUT_DIR}/train.csv")
+    df = pd.read_csv(f"{OUT_DIR}/labels.csv")
     picks = [(i, c) for c in halo_classes + [compare_class]
              for i in df[df["label"] == c]["id"].sample(args.per_class, random_state=args.seed)][:args.rows]
 
