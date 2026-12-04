@@ -34,6 +34,7 @@ import pandas as pd
 import timm
 import torch
 import torch.nn as nn
+from timm.optim import param_groups_layer_decay
 from torch.optim.swa_utils import AveragedModel
 from tqdm import tqdm
 
@@ -56,10 +57,15 @@ class FTConfig(Config):
                                          # patches, nothing resized or cropped. Weights: DINOv3 license, not gated
     pretrained: bool = True              # False: same architecture from random weights (sanity check only)
     drop_path: float = 0.1               # stochastic depth (timm drop_path_rate); Config.dropout = dropout before the head
-    lr: float = 1e-4                     # ONE lr for backbone and head: fit()'s warmup and the full-retrain replay
-                                         # (history.csv "lr") set the same lr in every parameter group. The warmup
-                                         # matters here: the new head starts random, small steps first keep its early
-                                         # gradients from wrecking the pretrained weights
+    lr: float = 1e-4                     # lr of the head (= of every layer with layer_decay 1); history.csv "lr", the
+                                         # warmup, the plateau cuts and the full-retrain replay all use this one, each
+                                         # layer gets it x its lr_scale. The warmup matters here: the new head starts
+                                         # random, small steps first keep its early gradients from wrecking the
+                                         # pretrained weights
+    layer_decay: float = 1.0             # layer-wise lr decay (standard ViT fine-tuning, BEiT/MAE): head x1, the block
+                                         # below x layer_decay, the one below x layer_decay^2, ... patch embedding last
+                                         # (ViT-B, 0.75: top block x0.75, bottom x0.03, patch embedding x0.024): the
+                                         # generic low layers move least. 1 = one lr for all (dinov3_b, dinov3_b_dedup)
     weight_decay: float = 0.05           # ConvNeXt fine-tuning recipe (Config: 1e-2 for the CNN)
     grad_checkpointing: bool = False     # recompute each block's activations in the backward pass instead of storing
                                          # them: far less GPU memory, ~30% more time, SAME results (checked: equal
@@ -116,6 +122,22 @@ def set_rng_state(r):
 RETRAIN_EPOCHS = None    # --retrain-epochs N: the retrain on all replays only the first N epochs of the lr plan
 
 
+def make_ft_optimizer(model, cfg: FTConfig):
+    """classifier_model.make_optimizer (AdamW, no decay on 1-d params), + layer-wise lr decay if cfg.layer_decay < 1:
+    timm's groups by depth, each with its "lr_scale" (head 1); every group starts at cfg.lr x lr_scale."""
+    if cfg.layer_decay >= 1:
+        return make_optimizer(model, cfg)
+    groups = param_groups_layer_decay(model, weight_decay=cfg.weight_decay, layer_decay=cfg.layer_decay)
+    opt = torch.optim.AdamW(groups, lr=cfg.lr)
+    for g in opt.param_groups: g["lr"] = cfg.lr * g["lr_scale"]
+    return opt
+
+
+def lr_scale(group):
+    """lr multiplier of a parameter group (layer-wise lr decay; 1 without it)."""
+    return group.get("lr_scale", 1.0)
+
+
 def fit_resumable(model, train_loader, val_loader, cfg, gpu_aug=None, ckpt="model.pt", on_epoch=None, lr_plan=None):
     """classifier_model.fit (same steps: keep the two in sync by hand) + resume. After every epoch the training state
     (weights, EMA, optimizer, scheduler, history, best, random generators) goes to <ckpt>.state; if that file exists
@@ -129,7 +151,8 @@ def fit_resumable(model, train_loader, val_loader, cfg, gpu_aug=None, ckpt="mode
     model.to(cfg.device)
     w = class_weights(train_loader.dataset.labels, cfg.num_classes, cfg.class_weighting).to(cfg.device)
     loss_fn = nn.CrossEntropyLoss(weight=w, label_smoothing=cfg.label_smoothing)
-    opt = make_optimizer(model, cfg)
+    opt = make_ft_optimizer(model, cfg)
+    base_lr = lambda: opt.param_groups[0]["lr"] / lr_scale(opt.param_groups[0])   # = cfg.lr's role (head lr)
     sched, plateau = make_scheduler(opt, cfg), cfg.scheduler == "plateau"
     ema = AveragedModel(model, multi_avg_fn=ema_avg(cfg.ema), use_buffers=True) if cfg.ema > 0 else None
     scored = model if ema is None else ema.module   # the weights that will be kept
@@ -146,15 +169,15 @@ def fit_resumable(model, train_loader, val_loader, cfg, gpu_aug=None, ckpt="mode
         tqdm.write(f"resumed from {state_file}: {start} epochs done"
                    + (f" (>= the {n_epochs} planned: final weights now)" if start >= n_epochs else ""))
     for ep in range(start, n_epochs):
-        if lr_plan is None and plateau and opt.param_groups[0]["lr"] < cfg.lr * cfg.min_lr_factor:
+        if lr_plan is None and plateau and base_lr() < cfg.lr * cfg.min_lr_factor:
             break                               # the last plateau is over (fit checks it at the end of the epoch)
         if lr_plan is not None:                     # replay: the scheduler is not used
-            for g in opt.param_groups: g["lr"] = float(lr_plan[ep])
+            for g in opt.param_groups: g["lr"] = float(lr_plan[ep]) * lr_scale(g)
         elif plateau and ep < cfg.warmup_epochs:    # warmup by hand: ReduceLROnPlateau only lowers the lr
-            for g in opt.param_groups: g["lr"] = cfg.lr * (ep + 1) / cfg.warmup_epochs
+            for g in opt.param_groups: g["lr"] = cfg.lr * (ep + 1) / cfg.warmup_epochs * lr_scale(g)
         tag = f"ep {ep + 1}/{n_epochs}"
         tr_loss, tr_m, _ = run_epoch(model, train_loader, loss_fn, cfg.device, opt, gpu_aug, cfg.amp, f"{tag} train", ema)
-        lr = opt.param_groups[0]["lr"]          # lr used in this epoch
+        lr = base_lr()                          # lr used in this epoch (the head's: the plan the replay scales back)
         row, msg = dict(epoch=ep + 1, train_loss=tr_loss, train_f1=tr_m), f"ep {ep + 1:3d}  train loss/F1 {tr_loss:.3f}/{tr_m:.3f}"
         if val_loader is not None:
             va_loss, va_m, va_c = run_epoch(scored, val_loader, loss_fn, cfg.device, None, gpu_aug, cfg.amp, f"{tag} val")
