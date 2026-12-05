@@ -56,21 +56,27 @@ class FTConfig(Config):
                                          # shape more than ImageNet CNNs), pretrained at 256 = our size: 16x16
                                          # patches, nothing resized or cropped. Weights: DINOv3 license, not gated
     pretrained: bool = True              # False: same architecture from random weights (sanity check only)
-    drop_path: float = 0.1               # stochastic depth (timm drop_path_rate); Config.dropout = dropout before the head
-    lr: float = 1e-4                     # lr of the head (= of every layer with layer_decay 1); history.csv "lr", the
+    # defaults = dinov3_b_lld3e-4 (best LB, docs/experiments.txt section 1); MixUp stays off (FTAugConfig.mixup_p 0)
+    epochs: int = 150                    # upper bound; plateau stops earlier (lld3e-4: 49 epochs)
+    warmup_epochs: int = 1
+    min_lr_factor: float = 0.03          # stop after the 3rd plateau cut (0.3^3 < 0.03)
+    class_weighting: str = "none"        # beat "sqrt" (CNN LB +0.021, ViT val +0.008)
+    drop_path: float = 0.2               # stochastic depth (timm drop_path_rate); Config.dropout = dropout before the head
+    lr: float = 3e-4                     # lr of the head (= of every layer with layer_decay 1); history.csv "lr", the
                                          # warmup, the plateau cuts and the full-retrain replay all use this one, each
                                          # layer gets it x its lr_scale. The warmup matters here: the new head starts
                                          # random, small steps first keep its early gradients from wrecking the
                                          # pretrained weights
-    layer_decay: float = 1.0             # layer-wise lr decay (standard ViT fine-tuning, BEiT/MAE): head x1, the block
+    layer_decay: float = 0.75            # layer-wise lr decay (standard ViT fine-tuning, BEiT/MAE): head x1, the block
                                          # below x layer_decay, the one below x layer_decay^2, ... patch embedding last
                                          # (ViT-B, 0.75: top block x0.75, bottom x0.03, patch embedding x0.024): the
                                          # generic low layers move least. 1 = one lr for all (dinov3_b, dinov3_b_dedup)
     weight_decay: float = 0.05           # ConvNeXt fine-tuning recipe (Config: 1e-2 for the CNN)
-    grad_checkpointing: bool = False     # recompute each block's activations in the backward pass instead of storing
+    grad_checkpointing: bool = True      # recompute each block's activations in the backward pass instead of storing
                                          # them: far less GPU memory, ~30% more time, SAME results (checked: equal
-                                         # outputs and gradients, drop_path included). For a shared / small GPU
-    num_workers: int = 4                 # images are in memory: workers only index + collate
+                                         # outputs and gradients, drop_path included). On: batch 64 fits 8 GB (~4.1 GB);
+                                         # a big GPU can pass --no-grad_checkpointing
+    num_workers: int = 0                 # images are in memory: workers only index + collate
 
 
 @dataclass
