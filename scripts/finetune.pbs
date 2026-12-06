@@ -5,12 +5,15 @@
 #PBS -l walltime=06:00:00
 #PBS -j oe
 
+# A broken node (2026-12-06: gpu01 + gpu02, NVML driver/library mismatch) is caught by the nvidia-smi check below;
+# to avoid one, add :host=<node> to the select line (every job of the list, resubmits included, follows it).
 # Fine-tunes of a pretrained backbone (scripts/finetune.py) on the cluster, in the style of the SNN jobs: venv from
 # /work, data read in place, a guard on what is already done, and a self-resubmit for what is left.
 # EXPERIMENTS below run one after the other, each to the end before the next starts (same tag = same experiment):
-#   train on the 70/20/10 split -> runs/<time>_<tag>/run.json, then retrain on all + test submission
-#   -> runs/<time>_<tag>/full/submission.csv   (finetune.py --full)
-# An experiment with its submission is skipped; when one ends, the next starts in the same job if >= 30 min are left.
+#   train on the 70/20/10 split -> runs/<time>_<tag>/run.json + its LB probe runs/<time>_<tag>/submission.csv;
+#   with FULL="--full" also the retrain on all + test submission -> runs/<time>_<tag>/full/submission.csv
+#   (finetune.py --full; a retrain left over: predict_test.py <run>)
+# An experiment with its csv is skipped; when one ends, the next starts in the same job if >= 30 min are left.
 # Training and the retrain save their state after every epoch: python is stopped ~10 min before the walltime, the
 # job submits itself again, and the next job continues from the last finished epoch (finetune.py --resume). It
 # resubmits only if this job made progress (no endless loop on a crash); a failure stops the whole list.
@@ -22,20 +25,16 @@
 # submit:   qsub /work/<user>/anndl/challenge/scripts/finetune.pbs      (once: the list runs by itself)
 # watch:    qstat -u $USER;   tail -f /work/<user>/anndl/challenge/runs/<tag>.log
 
-# 1. the experiments, in order: "tag|flags" (any FTConfig / FTAugConfig flag; fixed for the whole experiment: resume
-#    checks it). Early stop in all: --min_lr_factor 0.03 = stop after the 3rd lr cut (lr < 3% of --lr). dinov3_b:
-#    best val at ep 60, epochs 71-105 at lr <= 1.35e-6 changed nothing; this rule replayed on its curve stops at ep 69.
-#    --warmup_epochs 1 (user 2026-12-04; dinov3_b: 3): the warmup is per epoch (epoch k at lr x k/warmup), so 1 =
-#    full lr from the first epoch
+# 1. the experiments, in order: "tag|flags" (flags = changes to the defaults of classifier_model.Config, the best
+#    recipe; fixed for the whole experiment: resume checks it). Done here: dinov3_b, dinov3_b_dedup, dinov3_b_lld
+#    (docs/experiments.txt). Night 2026-12-05: ConvNeXt V2 vs V1, both ImageNet-22k pretrained, warmup 3
 EXPERIMENTS=(
-    # dinov3_b's recipe on the cleaned set of 2026-12-04 (2986 images)
-    "dinov3_b_dedup|--backbone vit_base_patch16_dinov3.lvd1689m --lr 5e-5 --warmup_epochs 1 --grad_checkpointing --min_lr_factor 0.03 --epochs 150"
-    # + layer-wise lr decay (head 1e-4, each block below x0.75: top block 7.5e-5, bottom 3e-6), no class weights,
-    #   drop_path 0.2
-    "dinov3_b_lld|--backbone vit_base_patch16_dinov3.lvd1689m --lr 1e-4 --layer_decay 0.75 --class_weighting none --drop_path 0.2 --warmup_epochs 1 --grad_checkpointing --min_lr_factor 0.03 --epochs 150"
+    "cnx2_in22k_wu3|--backbone convnextv2_base.fcmae_ft_in22k_in1k --warmup-epochs 3"
+    "cnx1_in22k_wu3|--backbone convnext_base.fb_in22k_ft_in1k --warmup-epochs 3"
 )
-RETRAIN=""                           # retrain on all: "--retrain-epochs N" replays only the first N epochs of the
-                                     # run's lr plan (empty = all: the plan already ends at the early stop)
+FULL=""                              # "--full": also retrain on all + full/submission.csv; "": training + LB probe only
+RETRAIN=""                           # retrain on all, when it runs on its own (predict_test.py): "--retrain-epochs N"
+                                     # replays only the first N epochs of the run's lr plan (empty = all)
 
 # 2. paths (everything in /work: /home is nearly full)
 ME=$(whoami)
@@ -50,16 +49,17 @@ export OMP_NUM_THREADS=${NCPUS:-8}
 
 cd "$REPO" || { echo "no $REPO"; exit 1; }
 mkdir -p runs
+DONE=$([ -n "$FULL" ] && echo full/submission.csv || echo submission.csv)   # the file that ends an experiment
 latest_run() { ls -d runs/*_"$TAG" 2>/dev/null | tail -1; }
 progress() {     # what is done so far: epochs of the training and of the retrain, files written
     for f in "$1/history.csv" "$1/full/history.csv"; do [ -f "$f" ] && echo $(( $(wc -l < "$f") - 1 )) || echo 0; done
-    ls "$1/run.json" "$1/full/model.pt" "$1/full/submission.csv" 2>/dev/null
+    ls "$1/run.json" "$1/submission.csv" "$1/full/model.pt" "$1/full/submission.csv" 2>/dev/null
 }
-next_experiment() {   # TAG, ARGS, LOG of the first experiment without its submission; fails if all are done
+next_experiment() {   # TAG, ARGS, LOG of the first experiment without its $DONE; fails if all are done
     for EXP in "${EXPERIMENTS[@]}"; do
         TAG=${EXP%%|*}; ARGS=${EXP#*|}; LOG=$REPO/runs/$TAG.log
         RUN=$(latest_run)
-        [ -n "$RUN" ] && [ -f "$RUN/full/submission.csv" ] || return 0
+        [ -n "$RUN" ] && [ -f "$RUN/$DONE" ] || return 0
     done
     return 1
 }
@@ -88,10 +88,14 @@ source "$VENV/bin/activate" || { say "no venv at $VENV"; exit 1; }
 say "job ${PBS_JOBID:-local} on $(uname -n): $TAG ($ARGS)"
 # GPUs are shared on the node (speed test 2026-12-03: another job held 12 GB of GPU 0, ours ran out of memory).
 # If PBS did not restrict the job to its GPU, torch would take GPU 0 whatever is on it -> take the freest one.
-nvidia-smi --query-gpu=index,name,memory.used,memory.total --format=csv,noheader | tee -a "$LOG"
+nvidia-smi --query-gpu=index,name,memory.used,memory.total --format=csv,noheader 2>&1 | tee -a "$LOG"
+if [ "${PIPESTATUS[0]}" -ne 0 ]; then   # e.g. "Driver/library version mismatch": the node's driver, not our code
+    say "nvidia-smi fails on $(uname -n): its NVIDIA driver is broken. Stop (no resubmit); pin another node in the"
+    say "#PBS -l select line (host=...) and tell the admins"; exit 1
+fi
 if [ -z "$CUDA_VISIBLE_DEVICES" ]; then
-    export CUDA_VISIBLE_DEVICES=$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits \
-                                  | sort -t, -k2 -nr | head -1 | cut -d, -f1)
+    FREEST=$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits | sort -t, -k2 -nr | head -1 | cut -d, -f1)
+    [[ "$FREEST" =~ ^[0-9]+$ ]] && export CUDA_VISIBLE_DEVICES=$FREEST   # a GPU index, never an error text
 fi
 say "CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True   # less fragmentation: same numbers, fewer false OOMs
@@ -104,21 +108,21 @@ while true; do
     BEFORE=$(progress "$RUN")
     LEFT=$((WALL - SECONDS - 600))
     if [ -z "$RUN" ]; then
-        say "new run: training, then retrain on all + submission ($((LEFT / 60)) min in this job)"
-        timeout --kill-after=60 $LEFT python scripts/finetune.py --tag "$TAG" $ARGS --full $RETRAIN >> "$LOG" 2>&1
-    elif [ ! -f "$RUN/run.json" ]; then
-        say "continuing the training of $RUN ($((LEFT / 60)) min in this job)"
-        timeout --kill-after=60 $LEFT python scripts/finetune.py --resume "$RUN" --tag "$TAG" --full $RETRAIN >> "$LOG" 2>&1
+        say "new run: training + LB probe${FULL:+, then retrain on all + submission} ($((LEFT / 60)) min in this job)"
+        timeout --kill-after=60 $LEFT python scripts/finetune.py --tag "$TAG" $ARGS $FULL >> "$LOG" 2>&1
+    elif [ ! -f "$RUN/run.json" ] || [ ! -f "$RUN/submission.csv" ]; then
+        say "continuing the training / LB probe of $RUN ($((LEFT / 60)) min in this job)"
+        timeout --kill-after=60 $LEFT python scripts/finetune.py --resume "$RUN" $FULL >> "$LOG" 2>&1
     else
         say "continuing the retrain on all + submission of $RUN ($((LEFT / 60)) min in this job)"
-        timeout --kill-after=60 $LEFT python scripts/finetune.py --predict "$RUN" $RETRAIN >> "$LOG" 2>&1
+        timeout --kill-after=60 $LEFT python scripts/predict_test.py "$RUN" $RETRAIN >> "$LOG" 2>&1
     fi
     RC=$?
     RUN=$(latest_run)
 
     # 4. done (next experiment), out of time (resubmit), or failed
-    if [ $RC -eq 0 ] && [ -f "$RUN/full/submission.csv" ]; then
-        say "done: $RUN/full/submission.csv"
+    if [ $RC -eq 0 ] && [ -f "$RUN/$DONE" ]; then
+        say "done: $RUN/$DONE"
         next_experiment || { echo "all experiments done"; exit 0; }
         if [ $((WALL - SECONDS - 600)) -lt 1800 ]; then
             say "next experiment: $TAG ($ARGS), in a new job (< 30 min left in this one)"; resubmit; exit 0

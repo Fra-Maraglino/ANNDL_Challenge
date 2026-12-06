@@ -1,4 +1,4 @@
-# this file draws the diagnostic plots of a training run (also called by train_classifier.py)
+# this file draws the diagnostic plots of a training run (also called by finetune.py)
 # usage:  python scripts/plot_run.py runs/<run> [runs/<run2> ...]   (re-draws from run.json / history.csv)
 # output in the run folder (the holdout is never plotted: it is not looked at while tuning):
 #   curves.png        loss, weighted F1 (train vs val) and learning rate per epoch; best epoch (info) and the
@@ -6,8 +6,8 @@
 #   class_curves.png  val F1 per class per epoch, one small panel per class (runs logging it: from 2026-12-02)
 #   val_results.png   row-normalized confusion matrix + per-class F1 with val support
 #   diagnostics.png   F1 by subset | stress test | class shares (true, predicted, under stress) |
-#                     F1 points lost per class | decision-bias offsets | confidence of hits vs errors
-#   errors.png        the most confident wrong val predictions, as the model saw them (ungained if the run did)
+#                     F1 points lost per class | confidence of hits vs errors
+#   errors.png        the most confident wrong val predictions (the image files, before augmentation)
 
 # import
 import argparse
@@ -124,19 +124,18 @@ def plot_val(cm, per_class_f1, path):
 
 
 def plot_diagnostics(info, val_preds, path):
-    """Six panels from run.json (+ val_preds.csv for the confidences); panels without data say so."""
+    """Five panels from run.json (+ val_preds.csv for the confidences); panels without data say so."""
     r, v = _val(info)
     cm = np.asarray(v["confusion_matrix"]); C, N = len(cm), cm.sum()
     f1c = np.asarray(v["per_class_f1"]); share = cm.sum(1) / N
-    fig, ax = plt.subplots(2, 3, figsize=(18, 9.5))
+    fig = plt.figure(figsize=(18, 9.5)); gs = fig.add_gridspec(2, 6)    # 3 panels on top, 2 below
+    ax = {(0, j): fig.add_subplot(gs[0, 2 * j:2 * j + 2]) for j in range(3)}
+    ax |= {(1, j): fig.add_subplot(gs[1, 3 * j:3 * j + 3]) for j in range(2)}
 
-    # 1. F1 by subset: underfitting (train clean vs val), TTA, bias, the subsets closest to test
-    db = r.get("decision_bias", {})
+    # 1. F1 by subset: underfitting (train clean vs val), TTA, the subsets closest to test
     rows = [("train, clean (no aug, no TTA)", r.get("train_clean", {}).get("weighted_f1")),
             ("val, no TTA", v.get("weighted_f1_no_tta")),
             ("val (TTA) = the score", v.get("weighted_f1")),
-            ("val + decision bias (fitted on val)", db.get("val_tuned")),
-            ("val, not gained", v.get("weighted_f1_not_gained")),
             (f"val, test-like (n={v.get('n_test_like')}, noisy)", v.get("weighted_f1_test_like"))]
     _hbars(ax[0, 0], [x for x in rows if x[1] is not None], "Weighted F1 by subset\n(final weights)")
 
@@ -172,20 +171,8 @@ def plot_diagnostics(info, val_preds, path):
           title=f"F1 points lost per class = share x (1 - F1)\nsum {lost.sum():.1f} = 100 x (1 - weighted F1)")
     a.grid(axis="x", visible=False)
 
-    # 5. decision bias: per-class offsets on the log-probabilities (tuned on val)
+    # 5. confidence of hits vs errors (val, TTA)
     a = ax[1, 1]
-    if db.get("bias") is not None:
-        b = np.asarray(db["bias"])
-        a.bar(range(C), b, color=[POS if x >= 0 else NEG for x in b], width=0.7)
-        a.axhline(0, color=MUTED, lw=1)
-        a.set(xticks=range(C), xlabel="class", ylabel="offset (log-prob)",
-              title=f"Decision bias (tuned on val): F1 {v['weighted_f1']:.3f} -> {db['val_tuned']:.3f}\n"
-                    f"blue favoured, red penalized; optimistic on val")
-        a.grid(axis="x", visible=False)
-    else: _off(a, "no decision bias in run.json")
-
-    # 6. confidence of hits vs errors (val, TTA)
-    a = ax[1, 2]
     if val_preds is not None:
         p = val_preds[[c for c in val_preds if c.startswith("prob_")]].to_numpy()
         conf, hit = p.max(1), (val_preds["pred"] == val_preds["label"]).to_numpy()
@@ -201,19 +188,16 @@ def plot_diagnostics(info, val_preds, path):
 
 
 def plot_errors(info, val_preds, path, k=24):
-    """Grid of the k most confident wrong val predictions, as the model saw them (ungained if the run did)."""
+    """Grid of the k most confident wrong val predictions (the image files, before augmentation)."""
     import torch                                     # heavy imports only for this plot
     from torchvision.io import ImageReadMode, read_image
     from classifier_model import Config
-    from sabotage import ungain
     p = val_preds[[c for c in val_preds if c.startswith("prob_")]].to_numpy()
     df = val_preds.assign(conf=p.max(1), p_true=p[np.arange(len(p)), val_preds["label"]])
     wrong = df[df["pred"] != df["label"]].nlargest(k, "conf")
     if wrong.empty: return False
     folder = os.path.join(Config().data_dir, "train")           # this machine's data, as predict_test.py does
     x = torch.stack([read_image(f"{folder}/{i}.png", ImageReadMode.RGB) for i in wrong["id"]]).float() / 255
-    undo = info["config"].get("ungain", False)
-    if undo: x = ungain(x)
     ncol = 6; nrow = int(np.ceil(len(wrong) / ncol))
     fig, axes = plt.subplots(nrow, ncol, figsize=(2.6 * ncol, 2.9 * nrow), squeeze=False)
     for ax in axes.flat: ax.set_axis_off()
@@ -221,8 +205,7 @@ def plot_errors(info, val_preds, path, k=24):
         ax.imshow(img.permute(1, 2, 0).numpy())
         ax.set_title(f"{w['id'][-5:]}  true {w['label']} -> {w['pred']}\nconf {w['conf']:.2f}, p(true) {w['p_true']:.2f}",
                      fontsize=8, color=INK)
-    fig.suptitle(f"Most confident wrong val predictions ({'ungained, ' if undo else ''}as the model saw them)",
-                 color=INK)
+    fig.suptitle("Most confident wrong val predictions", color=INK)
     fig.tight_layout(); fig.savefig(path, dpi=90); plt.close(fig)
     return True
 

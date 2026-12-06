@@ -1,271 +1,231 @@
-# this file fine-tunes a PRETRAINED backbone (any timm model) in the SAME pipeline as the custom CNN: same cleaned
-# data + ungain, same 70/20/10 split (val comparable with run0), same augmentation, fit() (warmup, scheduler, EMA,
-# final weights), TTA, run folder + run.json + plots, full retrain on all + submission. Only the model and the
-# defaults below change. Written for the PBS cluster (L4 GPUs, 23 GB); runs anywhere.
-# The current scripts are NOT modified: train_classifier.train_once and predict_test.predict_run are reused as they
-# are, with their model class and Config swapped for the ones below (see "wiring").
-# usage:  python scripts/finetune.py [--tag name] [--<any FTConfig / FTAugConfig field> value ...] [--full]
-#   e.g.  python scripts/finetune.py --tag dinov3_b --full          train on 70%, then retrain on all + submission
-#         python scripts/finetune.py --tag dinov3_s --backbone vit_small_patch16_dinov3.lvd1689m
-#         python scripts/finetune.py --predict runs/<run>            full retrain + submission of a finished run
-#         python scripts/finetune.py --predict runs/<run> --split-model   csv from the run's 70% model (LB probe)
-#         python scripts/finetune.py --resume runs/<run> [--full]    continue a training stopped mid-way (walltime)
-#         python scripts/finetune.py --predict runs/<run> --retrain-epochs 70   retrain on all replays only the first
-#                                    70 epochs of the run's lr plan (default: all; also with --full / --resume)
-#         python scripts/predict_test.py runs/<run> --holdout        the end check works as is (reads run.json only)
-# output: the same files as train_classifier.py (runs/<time>_<tag>/) and predict_test.py (<run>/full/)
-# backbones: any timm name, "<architecture>.<pretrained tag>" (timm.list_pretrained("convnext*")). The weights are
-#   downloaded once into $HF_HOME (default ~/.cache/huggingface: on the cluster point it to /work). Convnets take
-#   256x256 as is; fixed-size models (ViTs) are built with img_size=256 (timm interpolates the position embeddings).
-#   No resizing in any case.
-# resume: training (and the retrain on all) save their state after every epoch (<run>/model.pt.state,
-#   <run>/full/model.pt.state; deleted at the end), so a job stopped by the walltime continues from its last finished
-#   epoch (fit_resumable; scripts/finetune.pbs resubmits itself). The CNN scripts are unchanged (restart from epoch 1).
+# this file fine-tunes a pretrained backbone (any timm model: classifier_model.build_backbone) on the 70/20/10 split and
+# saves everything about the run in its own folder, the LB probe included (the test submission of this 70% model)
+# usage:  python scripts/finetune.py                       the defaults = the best recipe (classifier_model.Config)
+#         python scripts/finetune.py --lr 1e-4             one change -> runs/<time>_lr1e-4/ (the folder is named
+#                                                          after the settings given; --tag <name> to choose it)
+#         python scripts/finetune.py --resume runs/<run>   continue a training stopped mid-way (settings from the folder;
+#                                                          stopped before its LB probe: evaluated again + the probe)
+#         python scripts/finetune.py --full [...]          + retrain on all + its submission (= predict_test.py <run>)
+#   every Config / AugConfig field is a flag, spelled with "_" or "-" (--layer_decay 0.85 = --layer-decay 0.85),
+#   booleans as --tta / --no-tta, tuples with several values (--crop_scale 0.6 1.0)
+#   several runs in a row, bash and PowerShell:  python scripts/finetune.py --lr 1e-4; python scripts/finetune.py --drop_path 0.3
+# output: runs/<YYYYmmdd-HHMMSS>_<tag>/
+#   config.json         the settings, written first (a resume in this folder must have the same ones)
+#   model.pt            FINAL weights (EMA), written once when training ends; model.pt.state meanwhile (resume)
+#   model_best.pt       weights of the best-val epoch (val F1 no TTA), + their own LB probe best/submission.csv:
+#                       the experiment "best vs last epoch" (the official retrain replays all epochs, or
+#                       predict_test.py --retrain-epochs <best epoch> for the best one)
+#   history.csv         per-epoch loss / F1 / lr / val F1 per class  } rewritten every epoch,
+#   curves.png          train vs val loss, F1, lr                    } so they can be watched while training
+#   class_curves.png, val_results.png, diagnostics.png, errors.png: see plot_run.py (drawn at the end)
+#   val_preds.csv       id, label, pred, prob_0..9 (ensembles); holdout_preds.csv the same
+#   run.json            config, data sizes + class counts, git, environment, history, val and holdout results
+#                       (holdout: stored, never printed; read once on the last day, docs/experiments.txt), plus
+#                       train_clean (fit on un-augmented train images: underfitting check),
+#                       weighted_f1_test_like (images less noisy than half of test: the most test-like ~19%),
+#                       stress (val F1 + predicted class shares after test-like changes: augmentation.STRESS)
+#   submission.csv      the LB PROBE: test predictions of this 70% model (TTA, argmax), + submission_probs.csv
 
 # import
 import argparse
 import json
 import os
-import random
-from dataclasses import dataclass
+import re
+import sys
+import time
+from dataclasses import asdict, fields
 
 import numpy as np
 import pandas as pd
-import timm
 import torch
-import torch.nn as nn
-from timm.optim import param_groups_layer_decay
-from torch.optim.swa_utils import AveragedModel
-from tqdm import tqdm
 
 import predict_test
-import train_classifier
-from augmentation import NATIVE, AugConfig
-from classifier_model import (Config, class_weights, ema_avg, from_saved, make_optimizer, make_scheduler,
-                              run_epoch)
-from train_classifier import add_flags, build
+from augmentation import STRESS, AugConfig, GalaxyAugment
+from classifier_model import (MACHINE, ROOT, Config, build_backbone, check_norm, count_params, env_info, evaluate,
+                              f1_scores, fit, from_dict, git_info, load_config, make_loaders, predict, prob_table,
+                              seed_everything, test_like, to_loader, write_submission)
+from plot_run import plot_curves, plot_run
+
+RUNS_DIR = os.path.join(ROOT, "runs")
+OWN = {"tag", "resume", "full"}         # the flags of this script; every other flag is a setting
 
 
 # helpers
-@dataclass
-class FTConfig(Config):
-    """Config + the backbone; the fields redefined here are fine-tuning defaults (Config's are for the CNN from
-    scratch). Schedule = Config's, like the CNN: warmup, then plateau (lr x plateau_factor when val F1 stalls, stop
-    after the last drop), cap Config.epochs. channels / pool are CNN-only: ignored by the backbone."""
-    backbone: str = "vit_base_patch16_dinov3.lvd1689m"  # timm name: DINOv3 ViT-B/16 (self-supervised, relies on
-                                         # shape more than ImageNet CNNs), pretrained at 256 = our size: 16x16
-                                         # patches, nothing resized or cropped. Weights: DINOv3 license, not gated
-    pretrained: bool = True              # False: same architecture from random weights (sanity check only)
-    # defaults = dinov3_b_lld3e-4 (best LB, docs/experiments.txt section 1); MixUp stays off (FTAugConfig.mixup_p 0)
-    epochs: int = 150                    # upper bound; plateau stops earlier (lld3e-4: 49 epochs)
-    warmup_epochs: int = 1
-    min_lr_factor: float = 0.03          # stop after the 3rd plateau cut (0.3^3 < 0.03)
-    class_weighting: str = "none"        # beat "sqrt" (CNN LB +0.021, ViT val +0.008)
-    drop_path: float = 0.2               # stochastic depth (timm drop_path_rate); Config.dropout = dropout before the head
-    lr: float = 3e-4                     # lr of the head (= of every layer with layer_decay 1); history.csv "lr", the
-                                         # warmup, the plateau cuts and the full-retrain replay all use this one, each
-                                         # layer gets it x its lr_scale. The warmup matters here: the new head starts
-                                         # random, small steps first keep its early gradients from wrecking the
-                                         # pretrained weights
-    layer_decay: float = 0.75            # layer-wise lr decay (standard ViT fine-tuning, BEiT/MAE): head x1, the block
-                                         # below x layer_decay, the one below x layer_decay^2, ... patch embedding last
-                                         # (ViT-B, 0.75: top block x0.75, bottom x0.03, patch embedding x0.024): the
-                                         # generic low layers move least. 1 = one lr for all (dinov3_b, dinov3_b_dedup)
-    weight_decay: float = 0.05           # ConvNeXt fine-tuning recipe (Config: 1e-2 for the CNN)
-    grad_checkpointing: bool = True      # recompute each block's activations in the backward pass instead of storing
-                                         # them: far less GPU memory, ~30% more time, SAME results (checked: equal
-                                         # outputs and gradients, drop_path included). On: batch 64 fits 8 GB (~4.1 GB);
-                                         # a big GPU can pass --no-grad_checkpointing
-    num_workers: int = 0                 # images are in memory: workers only index + collate
+def add_flags(parser, cfg):
+    """One flag per dataclass field, typed from its default, spelled with "_" or "-"; tuples take several values."""
+    for f in fields(cfg):
+        v, names = getattr(cfg, f.name), sorted({f"--{f.name}", f"--{f.name.replace('_', '-')}"})
+        if isinstance(v, bool): parser.add_argument(*names, dest=f.name, action=argparse.BooleanOptionalAction)
+        elif isinstance(v, tuple): parser.add_argument(*names, dest=f.name, type=type(v[0]), nargs="+")
+        else: parser.add_argument(*names, dest=f.name, type=type(v))
 
 
-@dataclass
-class FTAugConfig(AugConfig):
-    """AugConfig with the normalization the pretrained weights were trained with (checked in check_norm)."""
-    mean: tuple = (0.485, 0.456, 0.406)  # ImageNet
-    std: tuple = (0.229, 0.224, 0.225)
+def build(cls, args):
+    """Dataclass with the defaults, overridden by the flags that were given."""
+    return from_dict(cls, {f.name: getattr(args, f.name) for f in fields(cls) if getattr(args, f.name) is not None})
 
 
-def build_backbone(cfg: FTConfig):
-    """timm backbone with a new cfg.num_classes head (random), pretrained weights everywhere else."""
-    kw = dict(pretrained=cfg.pretrained, num_classes=cfg.num_classes, drop_rate=cfg.dropout,
-              drop_path_rate=cfg.drop_path)
-    try:
-        model = timm.create_model(cfg.backbone, img_size=NATIVE, **kw)  # fixed-size models (ViTs): 256, not 224
-    except TypeError:                                                   # convnets have no img_size: any size works
-        model = timm.create_model(cfg.backbone, **kw)
-    model.set_grad_checkpointing(cfg.grad_checkpointing)
-    return model
+def auto_tag(argv):
+    """Folder name from the settings given, as typed: --lr 1e-4 --no-tta -> lr1e-4_no_tta; --backbone keeps the
+    architecture (convnext_small.eupe_lvd1689m -> convnext_small); no setting -> base."""
+    parts = []
+    for t in argv:
+        if t.startswith("--"):
+            name, _, val = t[2:].partition("=")
+            name = name.replace("-", "_")
+            parts.append(None if name in OWN else [name] + ([val] if val else []))
+        elif parts and parts[-1] is not None:
+            parts[-1].append(t)
+    fmt = lambda p: p[1].split(".")[0] if p[0] == "backbone" and len(p) > 1 else p[0] + "-".join(p[1:])
+    tag = "_".join(fmt(p) for p in parts if p)
+    return re.sub(r"[^A-Za-z0-9._+-]", "", tag) or "base"
 
 
-def check_norm(cfg: FTConfig, acfg: AugConfig):
-    """Warn if the normalization differs from the backbone's pretraining (e.g. CLIP-style models use 0.5 / 0.5)."""
-    pc = timm.models.get_pretrained_cfg(cfg.backbone)
-    assert pc is not None, f"unknown timm model {cfg.backbone!r} (see timm.list_pretrained())"
-    if (tuple(pc.mean), tuple(pc.std)) != (tuple(acfg.mean), tuple(acfg.std)):
-        print(f"WARNING: {cfg.backbone} was pretrained with mean {pc.mean} std {pc.std}, the run uses "
-              f"{acfg.mean} / {acfg.std} (pass --mean ... --std ... to match)")
+def make_run_dir(tag):
+    name = time.strftime("%Y%m%d-%H%M%S") + (f"_{tag}" if tag else "")
+    path = os.path.join(RUNS_DIR, name)
+    os.makedirs(path)                       # fails instead of overwriting an existing run
+    return path
 
 
-def safe_git_info(_orig=train_classifier.git_info):
-    """git_info without git installed (a cluster node): None instead of a crash when run.json is written."""
-    try:
-        return _orig()
-    except FileNotFoundError:
-        return {"commit": None, "dirty": None}
+def check_config(run_dir, cfg, acfg):
+    """config.json = the run's settings, written at the start. If the folder already has one (a resume), the
+    settings must be the same: weights trained with other settings would be evaluated as if they were these."""
+    path = os.path.join(run_dir, "config.json")
+    now = json.loads(json.dumps({"config": {k: v for k, v in asdict(cfg).items() if k not in MACHINE},
+                                 "aug_config": asdict(acfg)}))
+    if not os.path.exists(path):
+        with open(path, "w") as f: json.dump(now, f, indent=2)
+        return
+    old = json.load(open(path))
+    old["config"] = {k: v for k, v in old["config"].items() if k in now["config"]}   # fields removed since
+    diff = sorted(k for sec in now for k in set(now[sec]) | set(old.get(sec, {})) if now[sec].get(k) != old.get(sec, {}).get(k))
+    if diff: raise ValueError(f"{run_dir} holds a run with other settings ({diff}): resume it with those, or use a new folder")
 
 
-def rng_state():
-    return {"torch": torch.get_rng_state(), "numpy": np.random.get_state(), "python": random.getstate(),
-            "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
-
-
-def set_rng_state(r):
-    torch.set_rng_state(r["torch"]); np.random.set_state(r["numpy"]); random.setstate(r["python"])
-    if r["cuda"] is not None and torch.cuda.is_available(): torch.cuda.set_rng_state_all(r["cuda"])
-
-
-RETRAIN_EPOCHS = None    # --retrain-epochs N: the retrain on all replays only the first N epochs of the lr plan
-
-
-def make_ft_optimizer(model, cfg: FTConfig):
-    """classifier_model.make_optimizer (AdamW, no decay on 1-d params), + layer-wise lr decay if cfg.layer_decay < 1:
-    timm's groups by depth, each with its "lr_scale" (head 1); every group starts at cfg.lr x lr_scale."""
-    if cfg.layer_decay >= 1:
-        return make_optimizer(model, cfg)
-    groups = param_groups_layer_decay(model, weight_decay=cfg.weight_decay, layer_decay=cfg.layer_decay)
-    opt = torch.optim.AdamW(groups, lr=cfg.lr)
-    for g in opt.param_groups: g["lr"] = cfg.lr * g["lr_scale"]
-    return opt
-
-
-def lr_scale(group):
-    """lr multiplier of a parameter group (layer-wise lr decay; 1 without it)."""
-    return group.get("lr_scale", 1.0)
-
-
-def fit_resumable(model, train_loader, val_loader, cfg, gpu_aug=None, ckpt="model.pt", on_epoch=None, lr_plan=None):
-    """classifier_model.fit (same steps: keep the two in sync by hand) + resume. After every epoch the training state
-    (weights, EMA, optimizer, scheduler, history, best, random generators) goes to <ckpt>.state; if that file exists
-    at the start, training continues after its last epoch, as if never stopped (same shuffles and augmentations).
-    The state file is deleted once the final weights (ckpt) are written.
-    lr_plan + RETRAIN_EPOCHS: only the first RETRAIN_EPOCHS epochs are replayed (the same lrs, so a retrain started
-    with the whole plan continues identically); a resume already past them ends at once with the epochs it has."""
-    if lr_plan is not None and RETRAIN_EPOCHS is not None and RETRAIN_EPOCHS < len(lr_plan):
-        tqdm.write(f"lr plan cut to its first {RETRAIN_EPOCHS} of {len(lr_plan)} epochs (--retrain-epochs)")
-        lr_plan = lr_plan[:RETRAIN_EPOCHS]
-    model.to(cfg.device)
-    w = class_weights(train_loader.dataset.labels, cfg.num_classes, cfg.class_weighting).to(cfg.device)
-    loss_fn = nn.CrossEntropyLoss(weight=w, label_smoothing=cfg.label_smoothing)
-    opt = make_ft_optimizer(model, cfg)
-    base_lr = lambda: opt.param_groups[0]["lr"] / lr_scale(opt.param_groups[0])   # = cfg.lr's role (head lr)
-    sched, plateau = make_scheduler(opt, cfg), cfg.scheduler == "plateau"
-    ema = AveragedModel(model, multi_avg_fn=ema_avg(cfg.ema), use_buffers=True) if cfg.ema > 0 else None
-    scored = model if ema is None else ema.module   # the weights that will be kept
-    assert val_loader is not None or lr_plan is not None or not plateau, "plateau needs val (or an lr_plan to replay)"
-    best, hist, start = -1.0, [], 0
-    n_epochs = cfg.epochs if lr_plan is None else len(lr_plan)
-    state_file = ckpt + ".state"
-    if os.path.exists(state_file):                  # resume
-        st = torch.load(state_file, map_location="cpu", weights_only=False)
-        model.load_state_dict(st["model"]); opt.load_state_dict(st["opt"]); sched.load_state_dict(st["sched"])
-        if ema is not None: ema.load_state_dict(st["ema"])
-        best, hist, start = st["best"], st["hist"], len(st["hist"])
-        set_rng_state(st["rng"])
-        tqdm.write(f"resumed from {state_file}: {start} epochs done"
-                   + (f" (>= the {n_epochs} planned: final weights now)" if start >= n_epochs else ""))
-    for ep in range(start, n_epochs):
-        if lr_plan is None and plateau and base_lr() < cfg.lr * cfg.min_lr_factor:
-            break                               # the last plateau is over (fit checks it at the end of the epoch)
-        if lr_plan is not None:                     # replay: the scheduler is not used
-            for g in opt.param_groups: g["lr"] = float(lr_plan[ep]) * lr_scale(g)
-        elif plateau and ep < cfg.warmup_epochs:    # warmup by hand: ReduceLROnPlateau only lowers the lr
-            for g in opt.param_groups: g["lr"] = cfg.lr * (ep + 1) / cfg.warmup_epochs * lr_scale(g)
-        tag = f"ep {ep + 1}/{n_epochs}"
-        tr_loss, tr_m, _ = run_epoch(model, train_loader, loss_fn, cfg.device, opt, gpu_aug, cfg.amp, f"{tag} train", ema)
-        lr = base_lr()                          # lr used in this epoch (the head's: the plan the replay scales back)
-        row, msg = dict(epoch=ep + 1, train_loss=tr_loss, train_f1=tr_m), f"ep {ep + 1:3d}  train loss/F1 {tr_loss:.3f}/{tr_m:.3f}"
-        if val_loader is not None:
-            va_loss, va_m, va_c = run_epoch(scored, val_loader, loss_fn, cfg.device, None, gpu_aug, cfg.amp, f"{tag} val")
-            row |= dict(val_loss=va_loss, val_f1=va_m)
-            msg += f"  val {va_loss:.3f}/{va_m:.3f}"
-        if lr_plan is None:
-            if not plateau: sched.step()
-            elif ep >= cfg.warmup_epochs: sched.step(va_m)
-        hist.append(row | dict(lr=lr) | ({f"val_f1_c{c}": float(f) for c, f in enumerate(va_c)}
-                                         if val_loader is not None else {}))
-        tqdm.write(msg + f"  lr {lr:.1e}" + ("  *best" if val_loader is not None and va_m > best else ""))
-        if val_loader is not None: best = max(best, va_m)
-        st = {"model": model.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(),
-              "ema": ema.state_dict() if ema is not None else None, "best": best, "hist": hist, "rng": rng_state()}
-        torch.save(st, state_file + ".tmp"); os.replace(state_file + ".tmp", state_file)   # never half-written
-        if on_epoch is not None: on_epoch(pd.DataFrame(hist))
-    if ema is not None: model.load_state_dict(ema.module.state_dict())
-    torch.save(model.state_dict(), ckpt + ".tmp")
-    os.replace(ckpt + ".tmp", ckpt)
-    if os.path.exists(state_file): os.remove(state_file)
-    return model, pd.DataFrame(hist)
-
-
-def train_full_cut(run_dir, cfg, acfg, _orig=predict_test.train_full):
-    """predict_test.train_full + the true epoch count in full/info.json (train_full writes the length of the run's
-    lr plan there, which --retrain-epochs may have cut)."""
-    out = _orig(run_dir, cfg, acfg)
-    info_file = os.path.join(out, "info.json")
-    if os.path.exists(info_file):
-        with open(info_file) as f: info = json.load(f)
-        info["epochs"] = len(pd.read_csv(os.path.join(out, "history.csv")))
-        info["lr_plan_epochs"] = len(pd.read_csv(os.path.join(run_dir, "history.csv")))
-        with open(info_file, "w") as f: json.dump(info, f, indent=2, default=str)
+# training run
+def stress_test(model, loader, aug, cfg: Config):
+    """Weighted F1 (no TTA) + predicted class shares of a labelled loader, unchanged ("none") and after each
+    test-like change of augmentation.STRESS: shows which train/test difference hurts the model."""
+    y, out = np.asarray(loader.dataset.labels), {}
+    for name, change in {"none": lambda x: x, **STRESS}.items():
+        imgs = torch.cat([(change(x.to(cfg.device).float() / 255) * 255).round().byte().cpu()
+                          for x in loader.dataset.images.split(256)])
+        pred = predict(model, to_loader(imgs, y, cfg, False), aug, cfg.device).argmax(1)
+        out[name] = {"weighted_f1": f1_scores(y, pred, cfg.num_classes)[0],
+                     "pred_share": np.round(np.bincount(pred, minlength=cfg.num_classes) / len(pred), 3).tolist()}
     return out
 
 
-def load_ft_config(run_dir):
-    """(FTConfig, FTAugConfig) of a fine-tune run folder's config.json (machine fields: this machine's defaults)."""
-    with open(os.path.join(run_dir, "config.json")) as f: c = json.load(f)
-    return from_saved(FTConfig, c["config"]), from_saved(FTAugConfig, c["aug_config"])
+def train_once(cfg: Config, acfg: AugConfig, tag="", run_dir=None):
+    """Train one model, save weights + run.json + val/holdout predictions + the LB probe in a run folder.
+    Returns (run_dir, info). run_dir: an existing folder (--resume): training continues from its state file, or, if
+    the training had ended (model.pt), only the evaluation runs. Default: a new runs/<time>_<tag>."""
+    t0 = time.time()
+    if run_dir is None: run_dir = make_run_dir(tag)
+    print(f"run: {run_dir}")
+    check_config(run_dir, cfg, acfg)
+    seed_everything(cfg.seed)
+    tr, va, ho = make_loaders(cfg)
+    aug = GalaxyAugment(acfg).to(cfg.device)
+    model = build_backbone(cfg)
 
+    def on_epoch(h):                        # live: history.csv + curves.png are rewritten every epoch
+        h.to_csv(hist_csv, index=False)
+        plot_curves(h, os.path.join(run_dir, "curves.png"), ema=cfg.ema > 0)
 
-# wiring: Python looks a module-level name up when the function runs, so setting these attributes makes
-# train_once / train_full / load_model build the backbone, train with fit_resumable, and load_run rebuild FTConfig
-# (it would drop the backbone field otherwise). Only inside this process: train_classifier.py / predict_test.py run alone are unchanged.
-train_classifier.GalaxyCNN = build_backbone      # train_once: model = GalaxyCNN(cfg)
-predict_test.GalaxyCNN = build_backbone          # train_full (retrain on all), load_model (submission)
-predict_test.Config = FTConfig                   # load_run: the run's settings from run.json
-train_classifier.git_info = predict_test.git_info = safe_git_info
-train_classifier.fit = predict_test.fit = fit_resumable   # train_once / train_full: resumable training
-predict_test.train_full = train_full_cut         # predict_run: + the true epoch count in full/info.json
+    ckpt, hist_csv = os.path.join(run_dir, "model.pt"), os.path.join(run_dir, "history.csv")
+    resumed = os.path.exists(ckpt) and os.path.exists(hist_csv)   # fit writes model.pt only when training ends
+    if resumed:
+        print("resume: training already finished in this folder (model.pt) -> evaluation only")
+        model.load_state_dict(torch.load(ckpt, map_location=cfg.device))
+        hist = pd.read_csv(hist_csv)
+    else:
+        model, hist = fit(model, tr, va, cfg, aug, ckpt=ckpt, on_epoch=on_epoch)
+
+    results, C = {}, cfg.num_classes                         # all on the FINAL weights
+    for name, loader in [("val", va), ("holdout", ho)]:      # holdout: scored once, never used for choices
+        y, p = np.asarray(loader.dataset.labels), predict(model, loader, aug, cfg.device, tta=cfg.tta)
+        results[name] = evaluate(y, p, C)
+        t = test_like(loader.dataset, cfg.device)
+        results[name]["weighted_f1_test_like"] = f1_scores(y[t], p[t].argmax(1), C)[0]
+        results[name]["n_test_like"] = int(t.sum())
+        if cfg.tta:                                          # same model without TTA: shows what TTA adds
+            results[name]["weighted_f1_no_tta"] = evaluate(y, predict(model, loader, aug, cfg.device), C)["weighted_f1"]
+        prob_table(loader.dataset.ids, p, label=y, pred=p.argmax(1)).to_csv(
+            os.path.join(run_dir, f"{name}_preds.csv"), index=False)
+    d = tr.dataset                                           # un-augmented, eval mode, no TTA: how well it fits
+    results["train_clean"] = evaluate(np.asarray(d.labels), predict(model, to_loader(d.images, d.labels, cfg, False),
+                                                                     aug, cfg.device), C)
+    results["stress"] = stress_test(model, va, aug, cfg)
+    best = hist.loc[hist["val_f1"].idxmax()]                 # info only: the kept weights are the final ones
+
+    info = {
+        "tag": tag, "run_dir": run_dir,
+        "started": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t0)),
+        "git": git_info(), "env": env_info(cfg.device),
+        "config": asdict(cfg), "aug_config": asdict(acfg),
+        "model": {"class": type(model).__name__, "params": count_params(model)},
+        "data": {f"{k}_class_counts": np.bincount(l.dataset.labels, minlength=C).tolist()
+                 for k, l in [("train", tr), ("val", va), ("holdout", ho)]}
+                | {f"n_{k}": len(l.dataset) for k, l in [("train", tr), ("val", va), ("holdout", ho)]},
+        "results": {"best_epoch": int(best["epoch"]), "best_epoch_val_f1": float(best["val_f1"]),
+                    "epochs_run": len(hist), **results},
+        "resumed_from_weights": resumed,    # True: trained in an earlier call, only evaluated now (duration_s = eval)
+        "history": hist.to_dict("records"),
+    }
+    info["duration_s"] = round(time.time() - t0, 1)
+    with open(os.path.join(run_dir, "run.json"), "w") as f:
+        json.dump(info, f, indent=2, default=str)
+    try:
+        plot_run(run_dir)                   # every plot, from the files just written
+    except Exception as e:                  # a plot must not turn a finished run into a failed one
+        print(f"plots failed ({type(e).__name__}: {e}); the run is saved, redraw with: python scripts/plot_run.py {run_dir}")
+    tta = lambda r: f" (no TTA {r['weighted_f1_no_tta']:.4f})" if "weighted_f1_no_tta" in r else ""
+    print(f"weighted F1, final weights:  val {results['val']['weighted_f1']:.4f}{tta(results['val'])}"
+          f"  test-like {results['val']['weighted_f1_test_like']:.4f} (n={results['val']['n_test_like']})"
+          f"  train clean {results['train_clean']['weighted_f1']:.4f}"
+          f"  (val peaked at epoch {int(best['epoch'])}: {best['val_f1']:.4f})")
+    print("stress (val, no TTA):  " + "  ".join(f"{k} {v['weighted_f1']:.4f}" for k, v in results["stress"].items()))
+    torch.cuda.empty_cache()
+    loader, best_pt = None, os.path.join(run_dir, "model_best.pt")
+    if os.path.exists(best_pt):                              # first the best-val epoch's probe, then the last's: a
+        print(f"best-val epoch {int(best['epoch'])}: its own LB probe")   # folder with submission.csv has both
+        model.load_state_dict(torch.load(best_pt, map_location=cfg.device))
+        os.makedirs(os.path.join(run_dir, "best"), exist_ok=True)
+        loader = write_submission(model, cfg, acfg, os.path.join(run_dir, "best"))
+        model.load_state_dict(torch.load(ckpt, map_location=cfg.device))   # back to the final weights
+    write_submission(model, cfg, acfg, run_dir, loader)      # the LB probe (~15 min on the laptop)
+    print(f"  -> {run_dir}")
+    return run_dir, info
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="fine-tune a pretrained timm backbone on the 70/20/10 split "
-                                                 "(every FTConfig / FTAugConfig field is a flag)")
-    parser.add_argument("--tag", default="", help="short name appended to the run folder")
-    parser.add_argument("--full", action="store_true", help="after training: retrain on all the cleaned train set "
-                        "+ test submission (<run>/full/submission.csv)")
-    parser.add_argument("--predict", metavar="RUN_DIR", help="no training: full retrain + submission of a finished "
-                        "fine-tune run")
-    parser.add_argument("--split-model", action="store_true", help="with --predict: no retrain, the run's own 70%% "
-                        "model -> <run>/submission.csv (LB probe)")
-    parser.add_argument("--resume", metavar="RUN_DIR", help="continue the unfinished training in RUN_DIR from its "
-                        "last finished epoch; settings from its config.json (other flags ignored)")
-    parser.add_argument("--retrain-epochs", type=int, metavar="N", help="retrain on all (--full / --predict): replay "
-                        "only the first N epochs of the run's lr plan (default: all); a retrain already past N ends")
-    add_flags(parser, FTConfig()); add_flags(parser, FTAugConfig())
+    argv = sys.argv[1:] if argv is None else argv
+    parser = argparse.ArgumentParser(description="fine-tune a pretrained timm backbone on the 70/20/10 split, then "
+                                     "write its LB probe (every Config / AugConfig field is a flag)", allow_abbrev=False)
+    parser.add_argument("--tag", help="name of the run folder (default: the settings given, e.g. lr1e-4)")
+    parser.add_argument("--resume", metavar="RUN_DIR", help="continue the unfinished run in RUN_DIR from its last "
+                        "finished epoch; settings from its config.json")
+    parser.add_argument("--full", action="store_true", help="then retrain on all + submission (= predict_test.py)")
+    add_flags(parser, Config()); add_flags(parser, AugConfig())
     args = parser.parse_args(argv)
-    global RETRAIN_EPOCHS
-    RETRAIN_EPOCHS = args.retrain_epochs
-    cfg, acfg = build(FTConfig, args), build(FTAugConfig, args)
-    if args.predict:                     # the run's own settings come from its run.json
-        return predict_test.predict_run(args.predict, cfg.device, split_model=args.split_model)
-    if args.resume:                      # same folder, same settings (train_once checks config.json)
-        cfg, acfg = load_ft_config(args.resume)
+    if args.resume:                     # same folder, same settings (train_once checks config.json)
+        if all(os.path.exists(os.path.join(args.resume, f)) for f in ("run.json", "submission.csv")):
+            print(f"{args.resume} is complete already (run.json + submission.csv): nothing to resume")
+            return predict_test.predict_run(args.resume) if args.full else None
+        cfg, acfg = load_config(args.resume)
+        for k in MACHINE:               # this machine's flags still apply
+            if getattr(args, k) is not None: setattr(cfg, k, getattr(args, k))
+        tag = args.tag or os.path.basename(os.path.normpath(args.resume)).partition("_")[2]
+    else:
+        cfg, acfg, tag = build(Config, args), build(AugConfig, args), args.tag or auto_tag(argv)
     check_norm(cfg, acfg)
-    print(f"backbone {cfg.backbone} (pretrained: {cfg.pretrained}), lr {cfg.lr}, {cfg.scheduler} {cfg.epochs} epochs, "
-          f"batch {cfg.batch_size}, grad checkpointing {cfg.grad_checkpointing}, device {cfg.device}")
-    run_dir, _ = train_classifier.train_once(cfg, acfg, args.tag, run_dir=args.resume)
+    print(f"backbone {cfg.backbone}, lr {cfg.lr}, layer decay {cfg.layer_decay}, "
+          f"{cfg.scheduler} <= {cfg.epochs} epochs, batch {cfg.batch_size}, device {cfg.device}")
+    run_dir, _ = train_once(cfg, acfg, tag, run_dir=args.resume)
     if args.full:
-        predict_test.predict_run(run_dir, cfg.device)
+        predict_test.predict_run(run_dir)
     return run_dir
 
 
