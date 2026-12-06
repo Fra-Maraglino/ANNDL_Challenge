@@ -27,10 +27,11 @@
 
 # 1. the experiments, in order: "tag|flags" (flags = changes to the defaults of classifier_model.Config, the best
 #    recipe; fixed for the whole experiment: resume checks it). Done here: dinov3_b, dinov3_b_dedup, dinov3_b_lld
-#    (docs/experiments.txt). Night 2026-12-05: ConvNeXt V2 vs V1, both ImageNet-22k pretrained, warmup 3
+#    (docs/experiments.txt). 2026-12-06 (D): the teammates' DINOv3 ConvNeXt-B recipe where known (lr 1e-5 on every
+#    layer, batch 16) on A1's augmentation (free rotation back, jitter off). V1/V2 (not run, nodes were down):
+#    "cnx2_in22k_wu3|--backbone convnextv2_base.fcmae_ft_in22k_in1k", "cnx1_in22k_wu3|--backbone convnext_base.fb_in22k_ft_in1k"
 EXPERIMENTS=(
-    "cnx2_in22k_wu3|--backbone convnextv2_base.fcmae_ft_in22k_in1k --warmup-epochs 3"
-    "cnx1_in22k_wu3|--backbone convnext_base.fb_in22k_ft_in1k --warmup-epochs 3"
+    "d-dinov3-lr1e-5|--backbone convnext_base.dinov3_lvd1689m --lr 1e-5 --layer-decay 1.0 --batch-size 16 --rot-p 0.5 --jitter-p 0"
 )
 FULL=""                              # "--full": also retrain on all + full/submission.csv; "": training + LB probe only
 RETRAIN=""                           # retrain on all, when it runs on its own (predict_test.py): "--retrain-epochs N"

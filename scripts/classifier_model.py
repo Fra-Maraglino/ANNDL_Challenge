@@ -76,6 +76,9 @@ class Config:
     tta: bool = True                     # predict(): average softmax over the 8 rot90/flips (training/val curves: off)
     amp: bool = True                     # bfloat16 autocast in the TRAINING steps only (user 2026-12-06: faster, half the
                                          # activations); val, holdout, test and TTA predictions stay fp32. Older runs: off
+    pseudo: str = ""                     # csv (id,label) of pseudo-labelled TEST images (pseudo_review.ipynb section 6):
+                                         # added to the training images only, never to val / holdout; "" = none. A run
+                                         # keeps its own copy (<run>/pseudo_labels.csv), which its retrain on all uses
     # split
     val_frac: float = 0.2                # 70/20/10 split of the processed set: train / val / holdout
     holdout_frac: float = 0.1            # local test: scored once per run, never printed, never used for a choice
@@ -390,14 +393,26 @@ def to_loader(images, labels, cfg: Config, shuffle, ids=None, drop_last=False):
                       num_workers=cfg.num_workers, pin_memory=True, drop_last=drop_last)
 
 
+def add_pseudo(df, images, cfg: Config, labelled):
+    """Training (df: id, label; images) with cfg.pseudo's pseudo-labelled test images appended; unchanged if
+    cfg.pseudo is "". labelled: the whole labelled set (a pseudo id must not be one of its ids)."""
+    if not cfg.pseudo: return df, images
+    ps = pd.read_csv(cfg.pseudo)[["id", "label"]]
+    assert ps["id"].is_unique and not set(ps["id"]) & set(labelled["id"]), f"{cfg.pseudo}: repeated or labelled ids"
+    print(f"pseudo-labels: {len(ps)} test images ({cfg.pseudo}) join the {len(df)} training images")
+    return pd.concat([df[["id", "label"]], ps], ignore_index=True), torch.cat([images, load_images(ps["id"], cfg.test_dir)])
+
+
 def make_loaders(cfg: Config):
-    """Processed train set -> split -> (train, val, holdout) loaders. Images are read from disk once."""
+    """Processed train set -> split -> (train, val, holdout) loaders; cfg.pseudo's test images join train only.
+    Images are read from disk once."""
     df, images = load_processed(cfg)
     tr, va, ho = split(df, cfg.val_frac, cfg.holdout_frac, cfg.split_seed)
     pos = pd.Series(range(len(df)), index=df["id"])
-    take = lambda d, shuffle: to_loader(images[torch.tensor(pos[d["id"]].values)], d["label"].to_numpy(),
-                                        cfg, shuffle, ids=d["id"].tolist())
-    return take(tr, True), take(va, False), take(ho, False)
+    pick = lambda d: images[torch.tensor(pos[d["id"]].values)]
+    take = lambda d, imgs, shuffle: to_loader(imgs, d["label"].to_numpy(), cfg, shuffle, ids=d["id"].tolist())
+    tr, tr_images = add_pseudo(tr, pick(tr), cfg, df)
+    return take(tr, tr_images, True), take(va, pick(va), False), take(ho, pick(ho), False)
 
 
 def make_test_loader(cfg: Config):

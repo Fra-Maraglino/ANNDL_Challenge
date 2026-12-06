@@ -232,6 +232,7 @@ dataset_processed/*
 !dataset_processed/cleaning.csv
 !dataset_processed/label_review.csv
 !dataset_processed/labels.csv
+!dataset_processed/pseudo_labels.csv
 
 # docs folder 
 docs/

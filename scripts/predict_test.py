@@ -6,7 +6,7 @@
 # the retrain, in <run>/full/: same settings and seed as the run (its config.json), same number of epochs with the
 #   SAME lr in every epoch (the run's history.csv "lr" replayed: without val nothing can drive the plateau), final
 #   weights kept like the run. Class weights come from all the images. The last incomplete batch
-#   is dropped each epoch (shuffled: different images each time).
+#   is dropped each epoch (shuffled: different images each time). A --pseudo run: + its pseudo_labels.csv copy.
 #   Resumable: the same command continues a stopped retrain (full/model.pt.state); a finished one (full/model.pt) is
 #   reused: delete full/ to retrain.
 # output in <run>/full/: model.pt, history.csv (train loss/F1 + lr per epoch), info.json,
@@ -23,8 +23,8 @@ import pandas as pd
 import torch
 
 from augmentation import GalaxyAugment
-from classifier_model import (build_backbone, env_info, fit, git_info, load_config, load_processed, seed_everything,
-                              to_loader, write_submission)
+from classifier_model import (add_pseudo, build_backbone, env_info, fit, git_info, load_config, load_processed,
+                              seed_everything, to_loader, write_submission)
 
 
 # retrain on all
@@ -44,6 +44,9 @@ def train_full(run_dir, cfg, acfg, epochs=None):
         lr_plan = lr_plan[:epochs]
     seed_everything(cfg.seed)
     df, images = load_processed(cfg)
+    if cfg.pseudo: cfg.pseudo = os.path.join(run_dir, "pseudo_labels.csv")   # the run's own copy (finetune.py)
+    n_labelled = len(df)
+    df, images = add_pseudo(df, images, cfg, df)                             # + pseudo-labelled test images
     loader = to_loader(images, df["label"].to_numpy(), cfg, True, ids=df["id"].tolist(), drop_last=True)
     d = loader.dataset
     aug = GalaxyAugment(acfg).to(cfg.device)
@@ -53,7 +56,7 @@ def train_full(run_dir, cfg, acfg, epochs=None):
                   on_epoch=lambda h: h.to_csv(hist_csv, index=False), lr_plan=lr_plan)
     info = {"source_run": run_dir, "started": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t0)),
             "duration_s": round(time.time() - t0, 1), "git": git_info(), "env": env_info(cfg.device),
-            "data": {"n_images": len(df), "class_counts": np.bincount(d.labels, minlength=cfg.num_classes).tolist(),
+            "data": {"n_images": len(df), "n_pseudo": len(df) - n_labelled, "class_counts": np.bincount(d.labels, minlength=cfg.num_classes).tolist(),
                      "batches_per_epoch": len(loader), "dropped_per_epoch": len(df) % cfg.batch_size},
             "epochs": len(hist), "lr_plan_epochs": n_plan, "final_train_loss": float(hist["train_loss"].iloc[-1])}
     with open(os.path.join(out, "info.json"), "w") as f:

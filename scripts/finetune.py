@@ -6,13 +6,16 @@
 #         python scripts/finetune.py --resume runs/<run>   continue a training stopped mid-way (settings from the folder;
 #                                                          stopped before its LB probe: evaluated again + the probe)
 #         python scripts/finetune.py --full [...]          + retrain on all + its submission (= predict_test.py <run>)
+#         python scripts/finetune.py --pseudo dataset_processed/pseudo_labels.csv --tag pl-student
+#                                                          + pseudo-labelled test images in train (pseudo_review.ipynb)
 #   every Config / AugConfig field is a flag, spelled with "_" or "-" (--layer_decay 0.85 = --layer-decay 0.85),
 #   booleans as --tta / --no-tta, tuples with several values (--crop_scale 0.6 1.0)
 #   several runs in a row, bash and PowerShell:  python scripts/finetune.py --lr 1e-4; python scripts/finetune.py --drop_path 0.3
 # output: runs/<YYYYmmdd-HHMMSS>_<tag>/
 #   config.json         the settings, written first (a resume in this folder must have the same ones)
 #   model.pt            FINAL weights (EMA), written once when training ends; model.pt.state meanwhile (resume)
-#   model_best.pt       weights of the best-val epoch (val F1 no TTA), + their own LB probe best/submission.csv:
+#   model_best.pt       weights of the best-val epoch (val F1 no TTA), + their own LB probe best/submission.csv
+#                       and best/val_preds.csv (pseudo-label teachers at their best state: pseudo_review.ipynb):
 #                       the experiment "best vs last epoch" (the official retrain replays all epochs, or
 #                       predict_test.py --retrain-epochs <best epoch> for the best one)
 #   history.csv         per-epoch loss / F1 / lr / val F1 per class  } rewritten every epoch,
@@ -25,15 +28,17 @@
 #                       weighted_f1_test_like (images less noisy than half of test: the most test-like ~19%),
 #                       stress (val F1 + predicted class shares after test-like changes: augmentation.STRESS)
 #   submission.csv      the LB PROBE: test predictions of this 70% model (TTA, argmax), + submission_probs.csv
+#   pseudo_labels.csv   with --pseudo: the run's own copy of the pseudo-labels (in train_clean too)
 
 # import
 import argparse
 import json
 import os
 import re
+import shutil
 import sys
 import time
-from dataclasses import asdict, fields
+from dataclasses import asdict, fields, replace
 
 import numpy as np
 import pandas as pd
@@ -42,8 +47,8 @@ import torch
 import predict_test
 from augmentation import STRESS, AugConfig, GalaxyAugment
 from classifier_model import (MACHINE, ROOT, Config, build_backbone, check_norm, count_params, env_info, evaluate,
-                              f1_scores, fit, from_dict, git_info, load_config, make_loaders, predict, prob_table,
-                              seed_everything, test_like, to_loader, write_submission)
+                              f1_scores, fit, from_dict, from_saved, git_info, load_config, make_loaders, predict,
+                              prob_table, seed_everything, test_like, to_loader, write_submission)
 from plot_run import plot_curves, plot_run
 
 RUNS_DIR = os.path.join(ROOT, "runs")
@@ -97,8 +102,10 @@ def check_config(run_dir, cfg, acfg):
     if not os.path.exists(path):
         with open(path, "w") as f: json.dump(now, f, indent=2)
         return
-    old = json.load(open(path))
-    old["config"] = {k: v for k, v in old["config"].items() if k in now["config"]}   # fields removed since
+    saved = json.load(open(path))                          # fields removed since: dropped; added since: their default
+    old = json.loads(json.dumps({"config": {k: v for k, v in asdict(from_saved(Config, saved["config"])).items()
+                                            if k not in MACHINE},
+                                 "aug_config": asdict(from_saved(AugConfig, saved["aug_config"]))}))
     diff = sorted(k for sec in now for k in set(now[sec]) | set(old.get(sec, {})) if now[sec].get(k) != old.get(sec, {}).get(k))
     if diff: raise ValueError(f"{run_dir} holds a run with other settings ({diff}): resume it with those, or use a new folder")
 
@@ -125,6 +132,10 @@ def train_once(cfg: Config, acfg: AugConfig, tag="", run_dir=None):
     if run_dir is None: run_dir = make_run_dir(tag)
     print(f"run: {run_dir}")
     check_config(run_dir, cfg, acfg)
+    if cfg.pseudo:                          # the run's own copy: a later csv cannot change a resume or the retrain
+        own = os.path.join(run_dir, "pseudo_labels.csv")
+        if not os.path.exists(own): shutil.copyfile(cfg.pseudo, own)
+        cfg = replace(cfg, pseudo=own)
     seed_everything(cfg.seed)
     tr, va, ho = make_loaders(cfg)
     aug = GalaxyAugment(acfg).to(cfg.device)
@@ -168,7 +179,8 @@ def train_once(cfg: Config, acfg: AugConfig, tag="", run_dir=None):
         "model": {"class": type(model).__name__, "params": count_params(model)},
         "data": {f"{k}_class_counts": np.bincount(l.dataset.labels, minlength=C).tolist()
                  for k, l in [("train", tr), ("val", va), ("holdout", ho)]}
-                | {f"n_{k}": len(l.dataset) for k, l in [("train", tr), ("val", va), ("holdout", ho)]},
+                | {f"n_{k}": len(l.dataset) for k, l in [("train", tr), ("val", va), ("holdout", ho)]}
+                | {"n_pseudo": len(pd.read_csv(cfg.pseudo)) if cfg.pseudo else 0},     # included in n_train
         "results": {"best_epoch": int(best["epoch"]), "best_epoch_val_f1": float(best["val_f1"]),
                     "epochs_run": len(hist), **results},
         "resumed_from_weights": resumed,    # True: trained in an earlier call, only evaluated now (duration_s = eval)
@@ -192,8 +204,11 @@ def train_once(cfg: Config, acfg: AugConfig, tag="", run_dir=None):
     if os.path.exists(best_pt):                              # first the best-val epoch's probe, then the last's: a
         print(f"best-val epoch {int(best['epoch'])}: its own LB probe")   # folder with submission.csv has both
         model.load_state_dict(torch.load(best_pt, map_location=cfg.device))
-        os.makedirs(os.path.join(run_dir, "best"), exist_ok=True)
-        loader = write_submission(model, cfg, acfg, os.path.join(run_dir, "best"))
+        best_dir = os.path.join(run_dir, "best")
+        os.makedirs(best_dir, exist_ok=True)
+        y, p = np.asarray(va.dataset.labels), predict(model, va, aug, cfg.device, tta=cfg.tta)   # val only: teachers
+        prob_table(va.dataset.ids, p, label=y, pred=p.argmax(1)).to_csv(os.path.join(best_dir, "val_preds.csv"), index=False)
+        loader = write_submission(model, cfg, acfg, best_dir)
         model.load_state_dict(torch.load(ckpt, map_location=cfg.device))   # back to the final weights
     write_submission(model, cfg, acfg, run_dir, loader)      # the LB probe (~15 min on the laptop)
     print(f"  -> {run_dir}")
