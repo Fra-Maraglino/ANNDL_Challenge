@@ -1,0 +1,23 @@
+# AN2DL galaxy challenge: Python 3.12.
+# Versions = the local env every run used (conda env `anndl`, torch 2.14.1 built for CUDA 13).
+# GPU wheels with pip, as on the PBS cluster: install torch/torchvision first from the CUDA index, then the rest:
+#   pip install torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cu130
+#   pip install -r requirements.txt
+
+# models and training
+torch==2.14.1
+torchvision==0.29.*          # local 0.29.2; the cu130 index has 0.29.1 (cluster)
+timm==1.0.31                 # DINOv3 backbones (scripts/finetune.py); pulls huggingface_hub + safetensors
+numpy==2.5.5
+pandas==3.1.1
+scikit-learn==1.9.1
+tqdm==4.70.1
+
+# images, plots, notebook
+pillow==13.0.0
+matplotlib==3.11.2
+scipy==1.18.1                # clean_dataset.ipynb (duplicate buckets, shape test)
+ipywidgets==8.1.9            # clean_dataset.ipynb review widgets
+jupyterlab==4.6.6
+
+# Neural_Net_Worth_Challenge.ipynb runs on Colab: it installs kagglehub itself (google.colab, pytz come with Colab)

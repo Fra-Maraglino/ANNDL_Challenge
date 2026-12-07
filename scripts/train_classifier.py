@@ -29,9 +29,10 @@ import argparse
 import json
 import os
 import platform
+import shutil
 import subprocess
 import time
-from dataclasses import asdict, fields
+from dataclasses import asdict, fields, replace
 
 import numpy as np
 import pandas as pd
@@ -79,6 +80,7 @@ def check_config(run_dir, cfg, acfg):
         with open(path, "w") as f: json.dump(now, f, indent=2)
         return
     old = json.load(open(path))
+    old.setdefault("config", {}).setdefault("pseudo", "")
     diff = sorted(k for sec in now for k in set(now[sec]) | set(old.get(sec, {})) if now[sec].get(k) != old.get(sec, {}).get(k))
     if diff: raise ValueError(f"{run_dir} holds a run with other settings ({diff}): resume it with those, or use a new folder")
 
@@ -121,6 +123,12 @@ def train_once(cfg: Config, acfg: AugConfig, tag="", run_dir=None):
     if run_dir is None: run_dir = make_run_dir(tag)
     else: os.makedirs(run_dir, exist_ok=True)
     print(f"run: {run_dir}")
+    if cfg.pseudo:
+        pseudo_copy = os.path.join(run_dir, "pseudo_labels.csv")
+        if os.path.abspath(cfg.pseudo) != os.path.abspath(pseudo_copy):
+            if not os.path.exists(pseudo_copy):
+                shutil.copyfile(cfg.pseudo, pseudo_copy)
+            cfg = replace(cfg, pseudo=pseudo_copy)
     check_config(run_dir, cfg, acfg)
     seed_everything(cfg.seed)
     tr, va, ho = make_loaders(cfg)
@@ -210,7 +218,8 @@ def train_once(cfg: Config, acfg: AugConfig, tag="", run_dir=None):
         "data": {f"{k}_class_counts": np.bincount(l.dataset.labels, minlength=cfg.num_classes).tolist()
                  for k, l in [("train", tr), ("val", va), ("holdout", ho)]}
                 | {f"n_{k}": len(l.dataset) for k, l in [("train", tr), ("val", va), ("holdout", ho)]}
-                | {"train_gained_share": float(tr.dataset.gained.mean()), "gain_balance_p": gain_p},
+                | {"train_gained_share": float(tr.dataset.gained.mean()), "gain_balance_p": gain_p,
+                   "n_pseudo": len(pd.read_csv(cfg.pseudo)) if cfg.pseudo else 0},
         "results": epoch_results | {"epochs_run": len(hist), **results},
         "resumed_from_weights": resumed,    # True: trained in an earlier call, only evaluated now (duration_s = eval)
         "history": hist.to_dict("records"),

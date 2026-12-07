@@ -34,6 +34,7 @@ CLASS0_HARD_NEGATIVE_CLASSES = (0, 2, 4, 5, 7)
 class Config:
     data_dir: str = os.path.join(ROOT, "dataset_processed")    # cleaned train set: labels.csv + train/
     test_dir: str = os.path.join(ROOT, "dataset_original", "test")  # read-only
+    pseudo: str = ""                     # optional CSV of pseudo-labelled test images; appended to train only
     ungain: bool = True                  # divide the sabotage gain out of the train images at load (findings §2b);
                                          # test is never touched: its bright skies are natural (noise not amplified)
     num_classes: int = 10
@@ -456,19 +457,50 @@ def load_processed(cfg: Config):
     return df, images
 
 
+def add_pseudo(df, images, cfg: Config, labelled):
+    """Append pseudo-labelled test images to a training split, leaving validation and holdout unchanged."""
+    if not cfg.pseudo:
+        return df, images
+    pseudo = pd.read_csv(cfg.pseudo)
+    if not {"id", "label"}.issubset(pseudo.columns):
+        raise ValueError(f"{cfg.pseudo} must contain id and label columns")
+    pseudo = pseudo[["id", "label"]].copy()
+    if pseudo["id"].isna().any() or pseudo["id"].duplicated().any():
+        raise ValueError(f"{cfg.pseudo} contains missing or duplicate image ids")
+    if pseudo.empty:
+        raise ValueError(f"{cfg.pseudo} contains no pseudo labels")
+    pseudo["id"] = pseudo["id"].astype(str)
+    if set(pseudo["id"]) & set(labelled["id"]):
+        raise ValueError(f"{cfg.pseudo} contains ids already present in the labelled training set")
+    labels = pd.to_numeric(pseudo["label"], errors="raise")
+    if labels.isna().any() or (labels % 1 != 0).any() or not labels.between(0, cfg.num_classes - 1).all():
+        raise ValueError(f"{cfg.pseudo} contains labels outside 0..{cfg.num_classes - 1}")
+    pseudo["label"] = labels.astype(int)
+    if "gained" in df:
+        pseudo["gained"] = False
+    pseudo_images = load_images(pseudo["id"], cfg.test_dir)
+    print(f"pseudo-labels: {len(pseudo)} test images ({cfg.pseudo}) join the {len(df)} training images")
+    return pd.concat([df, pseudo], ignore_index=True), torch.cat([images, pseudo_images])
+
+
 def to_loader(images, labels, cfg: Config, shuffle, ids=None, gained=None, drop_last=False):
     return DataLoader(GalaxyDataset(images, labels, ids, gained), batch_size=cfg.batch_size, shuffle=shuffle,
                       num_workers=cfg.num_workers, pin_memory=True, drop_last=drop_last)
 
 
 def make_loaders(cfg: Config):
-    """Processed train set -> split -> (train, val, holdout) loaders. Images are read from disk once."""
+    """Processed train set -> split -> (train, val, holdout) loaders. Pseudo-labels join train only."""
     df, images = load_processed(cfg)
     tr, va, ho = split(df, cfg.val_frac, cfg.holdout_frac, cfg.split_seed, cfg.fold, cfg.n_folds)
     pos = pd.Series(range(len(df)), index=df["id"])
-    take = lambda d, shuffle: to_loader(images[torch.tensor(pos[d["id"]].values)], d["label"].to_numpy(),
-                                        cfg, shuffle, ids=d["id"].tolist(), gained=d["gained"].to_numpy())
-    return take(tr, True), take(va, False), take(ho, False)
+    pick = lambda d: images[torch.tensor(pos[d["id"]].values)]
+    tr, tr_images = add_pseudo(tr, pick(tr), cfg, df)
+
+    def take(data, data_images, shuffle):
+        return to_loader(data_images, data["label"].to_numpy(), cfg, shuffle,
+                         ids=data["id"].tolist(), gained=data["gained"].to_numpy())
+
+    return take(tr, tr_images, True), take(va, pick(va), False), take(ho, pick(ho), False)
 
 
 def make_test_loader(cfg: Config):

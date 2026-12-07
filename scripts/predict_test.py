@@ -38,8 +38,9 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from augmentation import AugConfig, GalaxyAugment, gain_balance_p
-from classifier_model import (LEGACY, ROOT, Config, GalaxyCNN, apply_bias, apply_class0_fusion, fit, from_saved,
-                              load_processed, make_test_loader, predict, prob_table, seed_everything, to_loader)
+from classifier_model import (LEGACY, ROOT, Config, GalaxyCNN, add_pseudo, apply_bias, apply_class0_fusion, fit,
+                              from_saved, load_processed, make_test_loader, predict, prob_table, seed_everything,
+                              to_loader)
 from train_classifier import env_info, git_info
 
 SAMPLE_SUB = os.path.join(ROOT, "dataset_original", "sample_submission.csv")
@@ -120,6 +121,10 @@ def train_full(run_dir, cfg: Config, acfg: AugConfig):
     lr_plan = pd.read_csv(os.path.join(run_dir, "history.csv"))["lr"].tolist()
     seed_everything(cfg.seed)
     df, images = load_processed(cfg)
+    if cfg.pseudo:
+        cfg.pseudo = os.path.join(run_dir, "pseudo_labels.csv")
+    n_labelled = len(df)
+    df, images = add_pseudo(df, images, cfg, df)
     loader = to_loader(images, df["label"].to_numpy(), cfg, True, ids=df["id"].tolist(),
                        gained=df["gained"].to_numpy(), drop_last=True)
     d = loader.dataset
@@ -131,7 +136,8 @@ def train_full(run_dir, cfg: Config, acfg: AugConfig):
                   on_epoch=lambda h: h.to_csv(hist_csv, index=False), lr_plan=lr_plan)
     info = {"source_run": run_dir, "started": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t0)),
             "duration_s": round(time.time() - t0, 1), "git": git_info(), "env": env_info(cfg.device),
-            "data": {"n_images": len(df), "class_counts": np.bincount(d.labels, minlength=cfg.num_classes).tolist(),
+            "data": {"n_images": len(df), "n_pseudo": len(df) - n_labelled,
+                     "class_counts": np.bincount(d.labels, minlength=cfg.num_classes).tolist(),
                      "gained_share": float(d.gained.mean()), "gain_balance_p": gain_p,
                      "batches_per_epoch": len(loader), "dropped_per_epoch": len(df) % cfg.batch_size},
             "epochs": len(lr_plan), "final_train_loss": float(hist["train_loss"].iloc[-1])}
