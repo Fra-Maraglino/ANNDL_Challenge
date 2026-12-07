@@ -21,7 +21,9 @@
 #   submission.csv        id,label in the order of sample_submission.csv (argmax)
 #   submission_bias.csv   the same with the run's decision_bias (per-class offsets tuned on the 70% model's val;
 #                         submit it only if the holdout improves with it: --holdout, at the end)
-#   submission_probs.csv  id, prob_0..9 (for ensembles later)
+#   submission_probs.csv  id, prob_0..9 (plus class0_aux_prob when the binary head exists)
+#   submission_class0_fusion.csv + _probs.csv   optional OOF-calibrated class-0 fusion when
+#                         <run>/class0_fusion.json is present; baseline outputs remain unchanged
 
 # import
 import argparse
@@ -36,8 +38,8 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from augmentation import AugConfig, GalaxyAugment, gain_balance_p
-from classifier_model import (LEGACY, ROOT, Config, GalaxyCNN, apply_bias, fit, from_saved, load_processed,
-                              make_test_loader, predict, prob_table, seed_everything, to_loader)
+from classifier_model import (LEGACY, ROOT, Config, GalaxyCNN, apply_bias, apply_class0_fusion, fit, from_saved,
+                              load_processed, make_test_loader, predict, prob_table, seed_everything, to_loader)
 from train_classifier import env_info, git_info
 
 SAMPLE_SUB = os.path.join(ROOT, "dataset_original", "sample_submission.csv")
@@ -144,15 +146,41 @@ def predict_run(run_dir, device, loader=None, split_model=False, adabn=False):
     next to the model that predicted (adabn: submission_adabn.csv + submission_adabn_probs.csv, no bias file).
     Returns the test loader to reuse."""
     cfg, acfg, results = load_run(run_dir, device)
+    fusion_file = os.path.join(run_dir, "class0_fusion.json")
+    calibration = None
+    if os.path.exists(fusion_file):
+        if getattr(cfg, "class0_aux_weight", 0) <= 0:
+            raise ValueError(f"{fusion_file} requires a run trained with class0_aux_weight > 0")
+        with open(fusion_file) as f:
+            calibration = json.load(f)
+        if not isinstance(calibration, dict) or not isinstance(calibration.get("weight"), (int, float)):
+            raise ValueError(f"{fusion_file} must contain a numeric weight")
+        if not np.isfinite(calibration["weight"]) or not isinstance(calibration.get("bias", 0.0), (int, float)) \
+                or not np.isfinite(calibration.get("bias", 0.0)):
+            raise ValueError(f"{fusion_file} must contain finite numeric weight and bias")
     folder = run_dir if split_model else train_full(run_dir, cfg, acfg)
     model = load_model(cfg, folder, device)
+    if os.path.exists(fusion_file):
+        if getattr(model, "class0_head", None) is None:
+            raise ValueError(f"{fusion_file} requires a model with a trained class-0 auxiliary head")
     if loader is None: _, loader = make_test_loader(cfg)         # test images are read once per call
     ids, aug, name = loader.dataset.ids, GalaxyAugment(acfg).to(device), "submission_adabn" if adabn else "submission"
     if adabn: adapt_bn(model, loader, aug, device)
-    probs = predict(model, loader, aug, device, cfg.amp, cfg.tta)
+    has_class0_aux = getattr(model, "class0_head", None) is not None
+    if has_class0_aux:
+        prediction = predict(model, loader, aug, device, cfg.amp, cfg.tta, return_class0_aux=True)
+        if not isinstance(prediction, tuple):
+            raise TypeError("predict did not return class-0 auxiliary scores for a model with that head")
+        probs, class0_aux_prob = prediction
+        extra_prob_cols = {"class0_aux_prob": class0_aux_prob}
+    else:
+        prediction = predict(model, loader, aug, device, cfg.amp, cfg.tta)
+        if isinstance(prediction, tuple):
+            raise TypeError("predict returned unexpected class-0 auxiliary scores")
+        probs, class0_aux_prob, extra_prob_cols = prediction, None, {}
     sub = write_submission(ids, probs.argmax(1), os.path.join(folder, f"{name}.csv"))
-    prob_table(ids, probs).to_csv(os.path.join(folder, f"{name}_probs.csv" if adabn else "submission_probs.csv"),
-                                  index=False)
+    prob_table(ids, probs, **extra_prob_cols).to_csv(
+        os.path.join(folder, f"{name}_probs.csv" if adabn else "submission_probs.csv"), index=False)
     share = lambda labels: np.round(np.bincount(labels, minlength=probs.shape[1]) / len(labels), 3).tolist()
     print(f"{folder}/{name}.csv: {len(sub)} rows;  predicted class shares: {share(sub['label'])}")
     if "decision_bias" in results and not adabn:
@@ -160,6 +188,20 @@ def predict_run(run_dir, device, loader=None, split_model=False, adabn=False):
                                  os.path.join(folder, "submission_bias.csv"))
         print(f"  submission_bias.csv: class shares {share(sub_b['label'])};  "
               f"{(sub_b['label'] != sub['label']).mean():.1%} of the labels changed by the bias")
+    if calibration is not None:
+        if class0_aux_prob is None:
+            raise ValueError(f"{fusion_file} requires class-0 auxiliary predictions")
+        fused_probs = apply_class0_fusion(
+            probs, class0_aux_prob, calibration["weight"], calibration.get("bias", 0.0))
+        fused_name = "submission_class0_fusion_adabn.csv" if adabn else "submission_class0_fusion.csv"
+        fused_path = os.path.join(folder, fused_name)
+        fused_sub = write_submission(ids, fused_probs.argmax(1), fused_path)
+        extra_cols = {"class0_aux_prob": class0_aux_prob}
+        prob_name = fused_name.removesuffix(".csv") + "_probs.csv"
+        prob_table(ids, fused_probs, **extra_cols).to_csv(os.path.join(folder, prob_name), index=False)
+        print(f"{fused_path}: calibrated class-0 fusion; weight={calibration['weight']:.3f}, "
+              f"bias={calibration.get('bias', 0.0):.3f}; "
+              f"predicted class shares {share(fused_sub['label'])}")
     del model; torch.cuda.empty_cache()
     return loader
 

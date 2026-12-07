@@ -8,8 +8,8 @@
 # output: runs/<YYYYmmdd-HHMMSS>_<tag>/
 #   config.json         the settings, written first (a resume in this folder must have the same ones)
 #   model.pt            FINAL weights (state_dict; EMA weights if --ema), written once when training ends
-#   history.csv         per-epoch loss / F1 / lr / val F1 per class  } rewritten every epoch,
-#   curves.png          train vs val loss, F1, lr                    } so they can be watched while training
+#   history.csv         per-epoch loss / F1 / val accuracy / lr      } rewritten every epoch,
+#   curves.png          train vs val loss, F1, accuracy, lr          } so they can be watched while training
 #   class_curves.png, val_results.png, diagnostics.png, errors.png: see plot_run.py (drawn at the end)
 #   val_preds.csv       id, label, pred, prob_0..9 (bias tuning / ensembles later); holdout_preds.csv the same
 #   run.json            config, aug config, data sizes + class counts, git, environment, history,
@@ -130,7 +130,8 @@ def train_once(cfg: Config, acfg: AugConfig, tag="", run_dir=None):
 
     def on_epoch(h):                        # live: history.csv + curves.png are rewritten every epoch
         h.to_csv(hist_csv, index=False)
-        plot_curves(h, os.path.join(run_dir, "curves.png"), ema=cfg.ema > 0)
+        plot_curves(h, os.path.join(run_dir, "curves.png"), ema=cfg.ema > 0,
+                    selection_metric=getattr(cfg, "selection_metric", None))
 
     ckpt, hist_csv = os.path.join(run_dir, "model.pt"), os.path.join(run_dir, "history.csv")
     resumed = os.path.exists(ckpt) and os.path.exists(hist_csv)   # fit writes model.pt only when training ends
@@ -143,7 +144,20 @@ def train_once(cfg: Config, acfg: AugConfig, tag="", run_dir=None):
 
     results, probs, C = {}, {}, cfg.num_classes              # all on the FINAL weights
     for name, loader in [("val", va), ("holdout", ho)]:      # holdout: scored once, never used for choices
-        y, p = np.asarray(loader.dataset.labels), predict(model, loader, aug, cfg.device, cfg.amp, cfg.tta)
+        y = np.asarray(loader.dataset.labels)
+        has_class0_aux = getattr(model, "class0_head", None) is not None
+        if has_class0_aux:
+            prediction = predict(model, loader, aug, cfg.device, cfg.amp, cfg.tta,
+                                 return_class0_aux=True)
+            if not isinstance(prediction, tuple):
+                raise TypeError("predict did not return class-0 auxiliary scores for a model with that head")
+            p, class0_aux_prob = prediction
+            extra_prediction_cols = {"class0_aux_prob": class0_aux_prob}
+        else:
+            prediction = predict(model, loader, aug, cfg.device, cfg.amp, cfg.tta)
+            if isinstance(prediction, tuple):
+                raise TypeError("predict returned unexpected class-0 auxiliary scores")
+            p, extra_prediction_cols = prediction, {}
         results[name], probs[name] = evaluate(y, p, C), (p, y)
         g, t = loader.dataset.gained, test_like(loader.dataset, cfg.device)   # test has no sabotaged images
         results[name]["weighted_f1_not_gained"] = f1_scores(y[~g], p[~g].argmax(1), C)[0]
@@ -152,7 +166,7 @@ def train_once(cfg: Config, acfg: AugConfig, tag="", run_dir=None):
         if cfg.tta:                                          # same model without TTA: shows what TTA adds
             results[name]["weighted_f1_no_tta"] = evaluate(y, predict(model, loader, aug, cfg.device, cfg.amp),
                                                            cfg.num_classes)["weighted_f1"]
-        prob_table(loader.dataset.ids, p, label=y, pred=p.argmax(1)).to_csv(
+        prob_table(loader.dataset.ids, p, label=y, pred=p.argmax(1), **extra_prediction_cols).to_csv(
             os.path.join(run_dir, f"{name}_preds.csv"), index=False)
     d = tr.dataset                                           # un-augmented, eval mode, no TTA: how well it fits
     results["train_clean"] = evaluate(np.asarray(d.labels), predict(model, to_loader(d.images, d.labels, cfg, False),
@@ -162,7 +176,30 @@ def train_once(cfg: Config, acfg: AugConfig, tag="", run_dir=None):
     results["decision_bias"] = {"bias": b.round(3).tolist(),
                                 "val_tuned": f1_scores(probs["val"][1], apply_bias(probs["val"][0], b), C)[0],
                                 "holdout": f1_scores(probs["holdout"][1], apply_bias(probs["holdout"][0], b), C)[0]}
-    best = hist.loc[hist["val_f1"].idxmax()]                 # info only: the kept weights are the final ones
+    selection_metric = getattr(cfg, "selection_metric", None)
+    if selection_metric == "accuracy":
+        selected = hist.sort_values(["val_accuracy", "val_loss"], ascending=[False, True]).iloc[0]
+    elif selection_metric == "loss":
+        selected = hist.sort_values(["val_loss", "val_f1"], ascending=[True, False]).iloc[0]
+    elif selection_metric == "f1":
+        selected = hist.sort_values(["val_f1", "val_loss"], ascending=[False, True]).iloc[0]
+    elif selection_metric is None:
+        selected = hist.loc[hist["val_f1"].idxmax()]
+    else:
+        raise ValueError(f"unsupported selection_metric: {selection_metric!r}; choose accuracy, loss, or f1")
+    best_accuracy = hist.loc[hist["val_accuracy"].idxmax()] if "val_accuracy" in hist else None
+    best_f1 = hist.loc[hist["val_f1"].idxmax()]
+    epoch_results = {
+        "best_epoch": int(selected["epoch"]),
+        "best_epoch_metric": selection_metric or "weighted_f1",
+        "best_epoch_val_accuracy": float(best_accuracy["val_accuracy"]) if best_accuracy is not None else None,
+        "best_epoch_val_f1": float(best_f1["val_f1"]),
+    }
+    if selection_metric is not None:
+        epoch_results["selection_metric"] = selection_metric
+        epoch_results["selected_epoch_val_accuracy"] = float(selected["val_accuracy"])
+        epoch_results["selected_epoch_val_loss"] = float(selected["val_loss"])
+        epoch_results["selected_epoch_val_f1"] = float(selected["val_f1"])
 
     info = {
         "tag": tag, "run_dir": run_dir,
@@ -174,8 +211,7 @@ def train_once(cfg: Config, acfg: AugConfig, tag="", run_dir=None):
                  for k, l in [("train", tr), ("val", va), ("holdout", ho)]}
                 | {f"n_{k}": len(l.dataset) for k, l in [("train", tr), ("val", va), ("holdout", ho)]}
                 | {"train_gained_share": float(tr.dataset.gained.mean()), "gain_balance_p": gain_p},
-        "results": {"best_epoch": int(best["epoch"]), "best_epoch_val_f1": float(best["val_f1"]),
-                    "epochs_run": len(hist), **results},
+        "results": epoch_results | {"epochs_run": len(hist), **results},
         "resumed_from_weights": resumed,    # True: trained in an earlier call, only evaluated now (duration_s = eval)
         "history": hist.to_dict("records"),
     }
@@ -188,11 +224,18 @@ def train_once(cfg: Config, acfg: AugConfig, tag="", run_dir=None):
     except Exception as e:                  # a plot must not turn a finished run into a failed trial
         print(f"plots failed ({type(e).__name__}: {e}); the run is saved, redraw with: python scripts/plot_run.py {run_dir}")
     tta = lambda r: f" (no TTA {r['weighted_f1_no_tta']:.4f})" if "weighted_f1_no_tta" in r else ""
-    print(f"weighted F1, final weights:  val {results['val']['weighted_f1']:.4f}{tta(results['val'])}"
+    weight_label = "selected weights" if selection_metric is not None else "final weights"
+    print(f"weighted F1, {weight_label}:  val {results['val']['weighted_f1']:.4f}{tta(results['val'])}"
           f"  not gained {results['val']['weighted_f1_not_gained']:.4f}"
           f"  test-like {results['val']['weighted_f1_test_like']:.4f} (n={results['val']['n_test_like']})"
-          f"  train clean {results['train_clean']['weighted_f1']:.4f}"
-          f"  (val peaked at epoch {int(best['epoch'])}: {best['val_f1']:.4f})")
+          f"  train clean {results['train_clean']['weighted_f1']:.4f}")
+    if selection_metric is not None:
+        print(f"selected by validation {selection_metric}: epoch {int(selected['epoch'])}, "
+              f"loss {selected['val_loss']:.4f}, F1 {selected['val_f1']:.4f}, "
+              f"accuracy {selected['val_accuracy']:.4f}")
+    else:
+        print(f"validation accuracy, final weights: {results['val']['accuracy']:.4f}"
+              f"  (val peaked at epoch {int(best_f1['epoch'])}: F1 {best_f1['val_f1']:.4f})")
     print("stress (val, no TTA):  " + "  ".join(f"{k} {v['weighted_f1']:.4f}" for k, v in results["stress"].items()))
     db = results["decision_bias"]
     print(f"decision bias (tuned on val): val {db['val_tuned']:.4f} (fitted there, optimistic; the holdout decides,"

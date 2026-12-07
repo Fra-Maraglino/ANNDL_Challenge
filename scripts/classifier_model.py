@@ -7,6 +7,7 @@ import math
 import os
 import random
 from dataclasses import dataclass, field
+from typing import Callable, Literal, Optional, Tuple, overload
 
 import numpy as np
 import pandas as pd
@@ -25,6 +26,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root 
 # torch.backends.cudnn.benchmark stays OFF (default): measured 2026-12-02 on the baseline, on vs off: same val F1
 # (0 of 703 argmax changed), no speed gain (16.7 vs 16.4 s per train epoch, +10 s autotuning) and +1.2 GB peak memory
 TEST_NOISE_P50 = 0.0174   # median sabotage.noise_level of the test set (findings §2c): test is cleaner than train
+CLASS0_HARD_NEGATIVE_CLASSES = (0, 2, 4, 5, 7)
 
 
 # helpers
@@ -161,8 +163,10 @@ def f1_scores(y, pred, num_classes):
 
 def evaluate(y, probs, num_classes):
     """Scores of predicted probabilities, as saved in run.json."""
-    weighted, f1, cm = f1_scores(y, probs.argmax(1), num_classes)
-    return {"weighted_f1": weighted, "per_class_f1": f1.round(4).tolist(), "confusion_matrix": cm.tolist()}
+    pred = probs.argmax(1)
+    weighted, f1, cm = f1_scores(y, pred, num_classes)
+    return {"accuracy": float((np.asarray(y) == pred).mean()), "weighted_f1": weighted,
+            "per_class_f1": f1.round(4).tolist(), "confusion_matrix": cm.tolist()}
 
 
 def tune_bias(probs, y, num_classes, grid=np.linspace(-1.5, 1.5, 31), sweeps=3):
@@ -201,12 +205,61 @@ def autocast(device, amp):
     return torch.autocast(device_type=torch.device(device).type, dtype=torch.bfloat16, enabled=amp)
 
 
-def run_epoch(model, loader, loss_fn, device, optimizer=None, gpu_aug=None, amp=False, desc="", ema=None):
+def masked_pair_loss(logits, targets, loss_fn):
+    """Auxiliary 6-vs-7 loss on matching labels only; returns zero if a batch has neither class."""
+    mask = (targets == 6) | (targets == 7)
+    if not mask.any():
+        return logits.new_zeros(())
+    return loss_fn(logits[mask].float(), (targets[mask] == 7).long())
+
+
+def one_vs_rest_loss(logits, targets, positive_class, loss_fn):
+    """Binary auxiliary loss over every sample; target is 1 for positive_class and 0 otherwise."""
+    return loss_fn(logits.float(), (targets == positive_class).long())
+
+
+def masked_class_subset_loss(logits, targets, class_ids, loss_fn):
+    """Auxiliary multiclass loss on the selected labels, mapped to contiguous head indices."""
+    selected = torch.as_tensor(class_ids, device=targets.device)
+    matches = targets[:, None] == selected[None, :]
+    mask = matches.any(dim=1)
+    if not mask.any():
+        return logits.new_zeros(())
+    local_targets = matches[mask].to(torch.long).argmax(dim=1)
+    return loss_fn(logits[mask].float(), local_targets)
+
+
+def run_epoch(model, loader, loss_fn, device, optimizer=None, gpu_aug=None, amp=False, desc="", ema=None,
+              auxiliary_weight=0.0,
+              auxiliary_loss_fn: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None,
+              auxiliary_forward: Optional[Callable[[torch.Tensor], Tuple[
+                  torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor],
+                  Optional[torch.Tensor]]]] = None,
+              class0_auxiliary_weight=0.0,
+              class0_auxiliary_loss_fn: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None,
+              class0_hard_negative_weight=0.0,
+              class0_hard_negative_loss_fn: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None):
     """One pass. Trains if optimizer is given (and updates the ema model after every step), else evaluates.
-    Returns (mean loss, weighted F1, per-class F1); in training they are measured on augmented images in train mode."""
+    Returns (mean loss, weighted F1, per-class F1, accuracy); in training these are measured on augmented images
+    in train mode."""
     train = optimizer is not None
+    if not np.isfinite(auxiliary_weight) or auxiliary_weight < 0:
+        raise ValueError("auxiliary_weight must be finite and non-negative")
+    if not np.isfinite(class0_auxiliary_weight) or class0_auxiliary_weight < 0:
+        raise ValueError("class0_auxiliary_weight must be finite and non-negative")
+    if not np.isfinite(class0_hard_negative_weight) or class0_hard_negative_weight < 0:
+        raise ValueError("class0_hard_negative_weight must be finite and non-negative")
+    if auxiliary_weight > 0 and auxiliary_loss_fn is None:
+        raise ValueError("auxiliary_loss_fn is required when auxiliary_weight is positive")
+    if class0_auxiliary_weight > 0 and class0_auxiliary_loss_fn is None:
+        raise ValueError("class0_auxiliary_loss_fn is required when class0_auxiliary_weight is positive")
+    if class0_hard_negative_weight > 0 and class0_hard_negative_loss_fn is None:
+        raise ValueError("class0_hard_negative_loss_fn is required when its weight is positive")
+    if train and (auxiliary_weight > 0 or class0_auxiliary_weight > 0
+                  or class0_hard_negative_weight > 0) and auxiliary_forward is None:
+        raise ValueError("auxiliary_forward is required when an auxiliary weight is positive")
     model.train(train)
-    total, preds, targets = 0.0, [], []
+    total, preds, targets, num_classes = 0.0, [], [], None
     bar = tqdm(loader, desc=desc, leave=False, dynamic_ncols=True)
     with torch.set_grad_enabled(train):
         for x, y in bar:
@@ -215,17 +268,73 @@ def run_epoch(model, loader, loss_fn, device, optimizer=None, gpu_aug=None, amp=
             y_a, y_b, lam = y, y, 1.0
             if train and gpu_aug is not None: x, y_a, y_b, lam = gpu_aug.mix(x, y)
             with autocast(device, amp):
-                logits = model(x)
-                loss = lam * loss_fn(logits.float(), y_a) + (1 - lam) * loss_fn(logits.float(), y_b)
+                if train and (auxiliary_weight > 0 or class0_auxiliary_weight > 0
+                              or class0_hard_negative_weight > 0):
+                    if auxiliary_forward is None:
+                        raise ValueError("auxiliary_forward is required when an auxiliary weight is positive")
+                    logits, auxiliary_logits, class0_auxiliary_logits, class0_hard_negative_logits = \
+                        auxiliary_forward(x)
+                    if auxiliary_weight > 0 and auxiliary_logits is None:
+                        raise ValueError("6-vs-7 auxiliary logits are required when auxiliary_weight is positive")
+                    if class0_auxiliary_weight > 0 and class0_auxiliary_logits is None:
+                        raise ValueError(
+                            "class-0 auxiliary logits are required when class0_auxiliary_weight is positive")
+                    if class0_hard_negative_weight > 0 and class0_hard_negative_logits is None:
+                        raise ValueError("class-0 hard-negative logits are required when its weight is positive")
+                else:
+                    logits = model(x)
+                    auxiliary_logits, class0_auxiliary_logits, class0_hard_negative_logits = None, None, None
+                num_classes = logits.shape[1]
+                main_loss = lam * loss_fn(logits.float(), y_a) + (1 - lam) * loss_fn(logits.float(), y_b)
+                loss = main_loss
+                aux_loss_value = 0.0
+                if auxiliary_weight > 0:
+                    if auxiliary_loss_fn is None:
+                        raise ValueError("auxiliary_loss_fn is required when auxiliary logits are returned")
+                    auxiliary_loss = (
+                        lam * masked_pair_loss(auxiliary_logits, y_a, auxiliary_loss_fn)
+                        + (1 - lam) * masked_pair_loss(auxiliary_logits, y_b, auxiliary_loss_fn)
+                    )
+                    loss = loss + auxiliary_weight * auxiliary_loss
+                    aux_loss_value = auxiliary_loss.item()
+                if class0_auxiliary_weight > 0:
+                    if class0_auxiliary_loss_fn is None:
+                        raise ValueError("class0_auxiliary_loss_fn is required when class-0 auxiliary logits are returned")
+                    class0_auxiliary_loss = (
+                        lam * one_vs_rest_loss(class0_auxiliary_logits, y_a, 0, class0_auxiliary_loss_fn)
+                        + (1 - lam) * one_vs_rest_loss(class0_auxiliary_logits, y_b, 0, class0_auxiliary_loss_fn)
+                    )
+                    loss = loss + class0_auxiliary_weight * class0_auxiliary_loss
+                    aux_loss_value += class0_auxiliary_loss.item()
+                if class0_hard_negative_weight > 0:
+                    if class0_hard_negative_loss_fn is None:
+                        raise ValueError(
+                            "class0_hard_negative_loss_fn is required when its weight is positive")
+                    hard_negative_loss = (
+                        lam * masked_class_subset_loss(
+                            class0_hard_negative_logits, y_a, CLASS0_HARD_NEGATIVE_CLASSES,
+                            class0_hard_negative_loss_fn)
+                        + (1 - lam) * masked_class_subset_loss(
+                            class0_hard_negative_logits, y_b, CLASS0_HARD_NEGATIVE_CLASSES,
+                            class0_hard_negative_loss_fn)
+                    )
+                    loss = loss + class0_hard_negative_weight * hard_negative_loss
+                    aux_loss_value += hard_negative_loss.item()
             if train:
                 optimizer.zero_grad(set_to_none=True); loss.backward(); optimizer.step()
                 if ema is not None: ema.update_parameters(model)
-            total += loss.item() * len(y)
-            bar.set_postfix(loss=f"{loss.item():.3f}")
+            total += main_loss.item() * len(y)
+            postfix = {"loss": f"{main_loss.item():.3f}"}
+            if auxiliary_logits is not None:
+                postfix["aux_loss"] = f"{aux_loss_value:.3f}"
+            bar.set_postfix(postfix)
             preds.append(logits.argmax(1).cpu()); targets.append(y.cpu())
+    if num_classes is None:
+        raise ValueError("run_epoch requires a non-empty loader")
     preds, targets = torch.cat(preds).numpy(), torch.cat(targets).numpy()
-    weighted, per_class, _ = f1_scores(targets, preds, logits.shape[1])
-    return total / len(targets), weighted, per_class
+    weighted, per_class, _ = f1_scores(targets, preds, num_classes)
+    accuracy = float((preds == targets).mean())
+    return total / len(targets), weighted, per_class, accuracy
 
 
 def lr_factor(cfg: Config):
@@ -285,13 +394,15 @@ def fit(model, train_loader, val_loader, cfg: Config, gpu_aug=None, ckpt="model.
         elif plateau and ep < cfg.warmup_epochs:    # warmup by hand: ReduceLROnPlateau only lowers the lr
             for g in opt.param_groups: g["lr"] = cfg.lr * (ep + 1) / cfg.warmup_epochs
         tag = f"ep {ep + 1}/{n_epochs}"
-        tr_loss, tr_m, _ = run_epoch(model, train_loader, loss_fn, cfg.device, opt, gpu_aug, cfg.amp, f"{tag} train", ema)
+        tr_loss, tr_m, _, _ = run_epoch(model, train_loader, loss_fn, cfg.device, opt, gpu_aug, cfg.amp,
+                                        f"{tag} train", ema)
         lr = opt.param_groups[0]["lr"]          # lr used in this epoch
         row, msg = dict(epoch=ep + 1, train_loss=tr_loss, train_f1=tr_m), f"ep {ep + 1:3d}  train loss/F1 {tr_loss:.3f}/{tr_m:.3f}"
         if val_loader is not None:
-            va_loss, va_m, va_c = run_epoch(scored, val_loader, loss_fn, cfg.device, None, gpu_aug, cfg.amp, f"{tag} val")
-            row |= dict(val_loss=va_loss, val_f1=va_m)
-            msg += f"  val {va_loss:.3f}/{va_m:.3f}"
+            va_loss, va_m, va_c, va_acc = run_epoch(scored, val_loader, loss_fn, cfg.device, None, gpu_aug,
+                                                     cfg.amp, f"{tag} val")
+            row |= dict(val_loss=va_loss, val_f1=va_m, val_accuracy=va_acc)
+            msg += f"  val loss/F1/acc {va_loss:.3f}/{va_m:.3f}/{va_acc:.3f}"
         if lr_plan is None:
             if not plateau: sched.step()
             elif ep >= cfg.warmup_epochs: sched.step(va_m)
@@ -373,19 +484,71 @@ def dihedral(x):
         yield r; yield r.flip(3)
 
 
+@overload
+def predict(model, loader, gpu_aug, device, amp: bool = False, tta: bool = False,
+            *, return_class0_aux: Literal[False] = False) -> np.ndarray: ...
+
+
+@overload
+def predict(model, loader, gpu_aug, device, amp: bool = False, tta: bool = False,
+            *, return_class0_aux: Literal[True]) -> tuple[np.ndarray, np.ndarray]: ...
+
+
 @torch.no_grad()
-def predict(model, loader, gpu_aug, device, amp=False, tta=False):
+def predict(model, loader, gpu_aug, device, amp=False, tta=False, *, return_class0_aux=False):
     """Softmax probabilities (N, C) for a loader, in loader order (eval mode, no random augmentation).
-    tta: average the softmax over the 8 rot90/flips (8x slower, exact symmetries: no interpolation)."""
+    tta: average the softmax over the 8 rot90/flips (8x slower, exact symmetries: no interpolation).
+    return_class0_aux: also return the class-0 probability from the binary auxiliary head."""
     assert not isinstance(loader.sampler, RandomSampler), "predict needs an unshuffled loader (rows = labels order)"
     model.eval().to(device)
-    out = []
+    out, class0_aux_out = [], []
+    if return_class0_aux and getattr(model, "class0_head", None) is None:
+        raise ValueError("class-0 auxiliary predictions requested, but this model has no class-0 auxiliary head")
     with autocast(device, amp):
         for x, _ in tqdm(loader, desc="predict" + (" (TTA x8)" if tta else ""), leave=False):
             x = gpu_aug(x.to(device), False)
             views = dihedral(x) if tta else [x]
-            out.append(torch.stack([model(v).float().softmax(1) for v in views]).mean(0).cpu())
-    return torch.cat(out).numpy()
+            if return_class0_aux:
+                main_probs, class0_aux_probs = [], []
+                for view in views:
+                    logits, _, class0_logits, _ = model.forward_with_aux(view)
+                    main_probs.append(logits.float().softmax(1))
+                    class0_aux_probs.append(class0_logits.float().softmax(1)[:, 1])
+                out.append(torch.stack(main_probs).mean(0).cpu())
+                class0_aux_out.append(torch.stack(class0_aux_probs).mean(0).cpu())
+            else:
+                out.append(torch.stack([model(v).float().softmax(1) for v in views]).mean(0).cpu())
+    probabilities = torch.cat(out).numpy()
+    if return_class0_aux:
+        return probabilities, torch.cat(class0_aux_out).numpy()
+    return probabilities
+
+
+def apply_class0_fusion(probabilities, class0_aux_prob, weight, bias=0.0):
+    """Adjust class-0 logit using calibrated binary-head evidence and renormalize probabilities."""
+    probabilities = np.asarray(probabilities, dtype=np.float64)
+    class0_aux_prob = np.asarray(class0_aux_prob, dtype=np.float64)
+    if probabilities.ndim != 2 or probabilities.shape[1] < 2:
+        raise ValueError("probabilities must have shape (N, C) with at least two classes")
+    if class0_aux_prob.shape != (len(probabilities),):
+        raise ValueError("class0_aux_prob must contain one score per probability row")
+    if not np.isfinite(weight) or not np.isfinite(bias):
+        raise ValueError("class-0 fusion weight and bias must be finite")
+    if not np.isfinite(probabilities).all() or not np.isfinite(class0_aux_prob).all():
+        raise ValueError("class-0 fusion inputs must be finite")
+    if (probabilities < 0).any() or (probabilities > 1).any() \
+            or not np.allclose(probabilities.sum(axis=1), 1.0, atol=1e-5):
+        raise ValueError("main predictions must be normalized probabilities in [0, 1]")
+    if (class0_aux_prob < 0).any() or (class0_aux_prob > 1).any():
+        raise ValueError("class0_aux_prob values must be in [0, 1]")
+    eps = 1e-7
+    probs = np.clip(probabilities, eps, 1.0)
+    aux = np.clip(class0_aux_prob, eps, 1.0 - eps)
+    logits = np.log(probs)
+    logits[:, 0] += float(weight) * (np.log(aux) - np.log1p(-aux)) + float(bias)
+    logits -= logits.max(axis=1, keepdims=True)
+    fused = np.exp(logits)
+    return fused / fused.sum(axis=1, keepdims=True)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,7 @@
 # this file draws the diagnostic plots of a training run (also called by train_classifier.py)
 # usage:  python scripts/plot_run.py runs/<run> [runs/<run2> ...]   (re-draws from run.json / history.csv)
 # output in the run folder (the holdout is never plotted: it is not looked at while tuning):
-#   curves.png        loss, weighted F1 (train vs val) and learning rate per epoch; best epoch (info) and the
-#                     final epoch (= the kept weights, with its TTA score) marked
+#   curves.png        loss, weighted F1, validation accuracy (when logged) and learning rate; checkpoint epoch marked
 #   class_curves.png  val F1 per class per epoch, one small panel per class (runs logging it: from 2026-12-02)
 #   val_results.png   row-normalized confusion matrix + per-class F1 with val support
 #   diagnostics.png   F1 by subset | stress test | class shares (true, predicted, under stress) |
@@ -56,32 +55,67 @@ def _val(info):
 
 
 # plots
-def plot_curves(hist: pd.DataFrame, path, final=None, ema=False):
-    """Loss, weighted F1 and lr per epoch. Dashed line: best val epoch (info only); ring: the final epoch = the
-    weights that are kept, annotated with its val F1 (+ its TTA score: final, from run.json, once the run ended)."""
-    best, last = hist.loc[hist["val_f1"].idxmax()], hist.iloc[-1]
+def plot_curves(hist: pd.DataFrame, path, final=None, ema=False, selection_metric=None, selected_epoch=None):
+    """Plot loss, F1, optional accuracy and lr. Mark the selected checkpoint epoch when configured."""
+    metric_selected = selection_metric in {"accuracy", "loss", "f1"}
+    if metric_selected:
+        if selected_epoch is not None and (hist["epoch"] == selected_epoch).any():
+            selected = hist.loc[hist["epoch"] == selected_epoch].iloc[0]
+        elif selection_metric == "accuracy":
+            selected = hist.sort_values(["val_accuracy", "val_loss"], ascending=[False, True]).iloc[0]
+        elif selection_metric == "loss":
+            selected = hist.sort_values(["val_loss", "val_f1"], ascending=[True, False]).iloc[0]
+        else:
+            selected = hist.sort_values(["val_f1", "val_loss"], ascending=[False, True]).iloc[0]
+    else:
+        selected = hist.loc[hist["val_f1"].idxmax()]
+    last = hist.iloc[-1]
+    peak_f1 = hist.loc[hist["val_f1"].idxmax()]
     val_label = "val (EMA weights)" if ema else "val"
-    fig, axes = plt.subplots(1, 3, figsize=(14, 3.6))
-    for ax, key, title in [(axes[0], "loss", "Cross-entropy loss"), (axes[1], "f1", "Weighted F1")]:
+    curves = [(key, title) for key, title in [("loss", "Cross-entropy loss"), ("f1", "Weighted F1")]
+              if f"train_{key}" in hist and f"val_{key}" in hist]
+    has_accuracy = "val_accuracy" in hist
+    n_axes = len(curves) + int(has_accuracy) + 1
+    fig, axes = plt.subplots(1, n_axes, figsize=(4.5 * n_axes, 3.6), squeeze=False)
+    axes = axes[0]
+    for ax, (key, title) in zip(axes, curves):
         _line(ax, hist["epoch"], hist[f"train_{key}"], TRAIN, "train (augmented, dropout on)")
         _line(ax, hist["epoch"], hist[f"val_{key}"], VAL, val_label)
-        ax.axvline(best["epoch"], color=INK, ls="--", lw=1)
-        ax.plot(last["epoch"], last[f"val_{key}"], "o", ms=10, mfc="none", mec=INK, mew=1.5)
+        ax.axvline(selected["epoch"], color=INK, ls="--", lw=1)
+        kept = selected if metric_selected else last
+        ax.plot(kept["epoch"], kept[f"val_{key}"], "o", ms=10, mfc="none", mec=INK, mew=1.5)
         ax.set(title=title, xlabel="epoch")
-    axes[1].text(0.98, 0.04, f"best {best['val_f1']:.3f} @ ep {int(best['epoch'])} (info)\n"
-                 f"final {last['val_f1']:.3f}" + (f", TTA {final:.3f}" if final is not None else "") + " (kept)",
-                 transform=axes[1].transAxes, ha="right", va="bottom", color=INK,
-                 bbox=dict(facecolor="white", edgecolor=GRID, boxstyle="round,pad=0.3"))
+    if has_accuracy:
+        ax = axes[len(curves)]
+        _line(ax, hist["epoch"], hist["val_accuracy"], VAL, val_label)
+        ax.axvline(selected["epoch"], color=INK, ls="--", lw=1)
+        ax.plot(selected["epoch"], selected["val_accuracy"], "o", ms=10, mfc="none", mec=INK, mew=1.5)
+        ax.set(title="Validation accuracy", xlabel="epoch", ylim=(0, 1))
+    if "f1" in [key for key, _ in curves]:
+        f1_ax = axes[[key for key, _ in curves].index("f1")]
+        if metric_selected:
+            annotation = (f"selected by {selection_metric} @ ep {int(selected['epoch'])}\n"
+                          f"loss {selected['val_loss']:.3f}, F1 {selected['val_f1']:.3f}"
+                          + (f", acc {selected['val_accuracy']:.3f}" if "val_accuracy" in hist else "")
+                          + (f", TTA {final:.3f}" if final is not None else ""))
+        else:
+            annotation = (f"best {peak_f1['val_f1']:.3f} @ ep {int(peak_f1['epoch'])} (info)\n"
+                          f"final {last['val_f1']:.3f}"
+                          + (f", TTA {final:.3f}" if final is not None else "") + " (kept)")
+        f1_ax.text(0.98, 0.04, annotation, transform=f1_ax.transAxes, ha="right", va="bottom", color=INK,
+                   bbox=dict(facecolor="white", edgecolor=GRID, boxstyle="round,pad=0.3"))
     handles, _ = axes[0].get_legend_handles_labels()
-    handles += [Line2D([], [], color=INK, ls="--", lw=1, label="best val epoch (info)"),
-                Line2D([], [], color=INK, marker="o", ms=8, mfc="none", ls="", label="final epoch (kept weights)")]
+    handles += [Line2D([], [], color=INK, ls="--", lw=1,
+                       label=f"selected by val {selection_metric}" if metric_selected else "best val F1 (info)"),
+                Line2D([], [], color=INK, marker="o", ms=8, mfc="none", ls="",
+                       label="selected checkpoint" if metric_selected else "final epoch (kept weights)")]
     axes[0].legend(handles=handles, frameon=False)
     for ax in axes: ax.xaxis.set_major_locator(MaxNLocator(integer=True))
     if "lr" in hist:
-        _line(axes[2], hist["epoch"], hist["lr"], TRAIN, "lr")
-        axes[2].set(title="Learning rate (used in the epoch)", xlabel="epoch", yscale="log")
+        _line(axes[-1], hist["epoch"], hist["lr"], TRAIN, "lr")
+        axes[-1].set(title="Learning rate (used in the epoch)", xlabel="epoch", yscale="log")
     else:
-        axes[2].set_axis_off()
+        axes[-1].set_axis_off()
     fig.tight_layout(); fig.savefig(path, dpi=110); plt.close(fig)
 
 
@@ -238,7 +272,11 @@ def plot_run(run_dir):
     out = lambda name: os.path.join(run_dir, name)
     _, v = _val(info) if info else ({}, {})
     final = v.get("weighted_f1", v.get("val_weighted_f1"))
-    plot_curves(hist, out("curves.png"), final, ema=bool(info and info["config"].get("ema", 0)))
+    run_results = info["results"] if info else {}
+    metric = run_results.get("selection_metric")
+    selected_epoch = run_results.get("best_epoch") if metric == "accuracy" else None
+    plot_curves(hist, out("curves.png"), final, ema=bool(info and info["config"].get("ema", 0)),
+                selection_metric=metric, selected_epoch=selected_epoch)
     counts = np.asarray(v["confusion_matrix"]).sum(1) if info else None
     plot_class_curves(hist, out("class_curves.png"), counts)
     if info:
