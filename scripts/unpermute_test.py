@@ -9,8 +9,8 @@ energy, 99th percentile. Permuting an image = permuting these columns, so a grad
 
 -> dataset_processed/test_perm.csv (id, perm = the order the test image has, conf, p_<order>)
    dataset_processed/test_unperm/<id>.png (all test images, natural channel order)
-usage: python scripts/unpermute_test.py"""
-import itertools, os
+usage: python scripts/unpermute_test.py [--restore-only: no detection, restore with the orders in test_perm.csv]"""
+import argparse, itertools, os
 from multiprocessing import Pool
 import numpy as np, pandas as pd, torch, torch.nn.functional as F
 from PIL import Image
@@ -70,6 +70,20 @@ def restore(args):
 
 
 def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--restore-only", action="store_true", help="no detection: restore with dataset_processed/"
+                    "test_perm.csv as it is (the tracked orders every model used)")
+    if ap.parse_args().restore_only:
+        res = pd.read_csv(f"{ROOT}/dataset_processed/test_perm.csv")
+    else:
+        res = detect()
+    os.makedirs(OUT, exist_ok=True)
+    with Pool(8) as pool: pool.map(restore, list(zip(res.id, res.perm)), chunksize=64)
+    print(f"{len(res)} images -> {OUT} ({(res.perm != 'RGB').sum()} re-ordered)")
+
+
+def detect():
+    """Channel order of every test image -> dataset_processed/test_perm.csv (the table)."""
     torch.set_num_threads(8)
     train_ids = pd.read_csv(f"{ROOT}/dataset_processed/labels.csv")["id"]
     test_ids = sorted(f[:-4] for f in os.listdir(TEST) if f.endswith(".png"))
@@ -89,9 +103,7 @@ def main():
     res.to_csv(f"{ROOT}/dataset_processed/test_perm.csv", index=False)
     print("test channel orders (%):", (res.perm.value_counts(normalize=True) * 100).round(1).to_dict(),
           f"| confidence < 0.7: {(res.conf < 0.7).sum()} images")
-    os.makedirs(OUT, exist_ok=True)
-    with Pool(8) as pool: pool.map(restore, list(zip(res.id, res.perm)), chunksize=64)
-    print(f"{len(res)} images -> {OUT} ({(res.perm != 'RGB').sum()} re-ordered)")
+    return res
 
 
 if __name__ == "__main__":

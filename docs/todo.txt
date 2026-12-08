@@ -57,19 +57,20 @@ Legend:  [x] done   [ ] to do   [~] partly   [-] not doing
 [x] Decision: argmax; val-tuned class offsets lost on the LB 8 of 9 -> only priors: class 7 (class7_scale), then
     all-class prior match on the submitted files (make_ens.py, shares = train: LB +0.0031)
 [x] Test class shares ~ train (our data = Galaxy10, stratified); class 7 over-predicted on test only -> class7_scale
-    [ ] recheck on the restored test: the excess may come from the shuffled colours (dataset_findings.txt §2d)
+    [x] recheck on the restored test: the excess came from the shuffled colours (15.3% -> 14.8% = train; §2d)
 [ ] Holdout read once at the end
 
 8. SUBMISSION
 [x] <run>/full/submission.csv (+ submission_probs.csv for ensembles); 70% probe: --predict <run> --split-model
-[x] Ensemble = equal prob average of full retrains, one per backbone family (make_ens.py); best LB 0.8648 =
-    distilled students + prior match (experiments.txt)
+[x] Ensemble = equal prob average of full retrains, one per backbone family (make_ens.py); best LB 0.8759 =
+    distilled students on the colour-restored test + prior match (experiments.txt)
 [~] COLOUR FIX (12-08 evening; one GPU job at a time; logs in runs/unperm/; files A / B / C in runs/unperm/):
     0. python scripts/unpermute_test.py   (CPU 2 min) -> dataset_processed/test_perm.csv + test_unperm/       [x]
     1. python scripts/predict_saved.py runs/20261208-student-{cnx,vit,eupe}-T1   (saved models, no training, GPU
        ~5 min each) -> runs/unperm/<run>/full/submission_probs.csv; make_ens.py on the 3 -> A (students + prior):
-       the LB check of the fix (expected +0.01..0.02 over 0.8648)
-    2. the same for the 5 teacher members (folds 0/1/4 | S3 | vit3e-4) -> make_ens.py --rule c7 --teacher ->
+       the LB check of the fix (expected +0.01..0.02 over 0.8648) -> LB 0.8759 (+0.011)                        [x]
+    2. the same for 3 teacher members (aux run = class0_fold4 | S3 | vit3e-4; LB 0.8602 unrestored vs 0.8579 for
+       T1's 3 folds) -> make_ens.py --rule c7 --teacher ->
        runs/teachers/T1u.csv; make_ens.py -> B (teacher + prior)
     3. students re-distilled from T1u on the restored images (delegable, ~50-70 min each; folders ready):
        GALAXY_TEST_DIR=$PWD/dataset_processed/test_unperm python scripts/finetune.py --predict

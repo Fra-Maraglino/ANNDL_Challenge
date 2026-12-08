@@ -57,7 +57,8 @@ Legend:  [x] done   [ ] to do   [~] partly done   [-] decided NOT to do
   G to an extreme make green stars / magenta galaxies (G not the middle channel on > 65% of bright pixels: 26.5% of
   test, 0.5% of train). Copy pairs agree: test_00753 = train_04035 with G <-> B, test_13619 = train_00564 with R <-> B.
 - Cost: new-baseline 70% model on its val images, natural 0.839 vs the 5 shuffles 0.759-0.827 (mean -0.051) ->
-  ~-0.018 expected on the LB (35% of test). The class-7 excess on test may come from it: shuffled-looking test images
+  ~-0.018 expected on the LB (35% of test). LB with the restore (same models): 0.8648 -> 0.8759 (+0.011).
+  The class-7 excess on test came from it (15.3% -> 14.8% = train after the restore): shuffled-looking test images
   get 15.6-23.7% class 7 vs 13.6-15.3% on natural-looking ones -> recheck after the fix.
 - Missed until now: colour medians look equal (§10) and val has no shuffled images, so val never showed it.
 [x] scripts/unpermute_test.py (CPU, 2 min): per channel 8 band fingerprints (sky level and noise, bright-pixel and

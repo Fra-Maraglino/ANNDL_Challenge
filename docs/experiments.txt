@@ -12,20 +12,24 @@ Words used below
   families    D = DINOv3 ConvNeXt-B, E = EUPE ConvNeXt-B, V = DINOv3 ViT-B
   c7          class-7 correction: prob_7 x s before the argmax, s chosen so class 7 = its train share (14.8%)
   prior       all-class prior match: one multiplier per class so every class's test share = its train share
-  teacher     T1 = family average (D: 3 folds | E: S3 | V: vit3e-4), c7-corrected (runs/teachers/T1.csv)
+  teacher     T1 = family average (D: 3 folds | E: S3 | V: vit3e-4), c7-corrected (runs/teachers/T1.csv);
+              T1u = aux run (D fold4) | S3 | vit3e-4 on the restored test, c7 (runs/teachers/T1u.csv)
   student     a family's recipe retrained on all labelled images + the test images with the teacher's soft probs
 
 
 ======================================================================
 1. STATUS (12-08 evening, deadline midnight)
 ======================================================================
-- Best LB 0.8648: 3 distilled students (D | V | E) + prior match
-  (runs/20261207-191442_ens-3fam-aux/ens-students3-prior.csv).
+- Best LB 0.8773: ONE student, st-D re-distilled from T1u on the restored test (student-cnx-T1u, its own
+  submission.csv, no prior match). File A = the 3 old students (D | V | E) on the restored test + prior: 0.8759
+  (runs/unperm/A_students3-unperm-prior.csv). Before the fix: 0.8648, the same models on the test as given.
 - Found 12-08 evening: 35% of the test images have shuffled colour channels (dataset_findings.txt §2d). On shuffled
-  val images a model loses 0.051 -> ~0.018 expected on the LB. The fix is running (todo.txt §8):
-    A  the saved students on the restored test + prior            runs/unperm/A_students3-unperm-prior.csv   LB pending
+  val images a model loses 0.051 -> ~0.018 expected on the LB. The fix (todo.txt §8):
+    A  the saved students on the restored test + prior            runs/unperm/A_students3-unperm-prior.csv   0.8759
     B  the saved teacher members on the restored test + prior     runs/unperm/B_teacher-unperm-prior.csv
     C  students re-distilled from T1u on the restored images      runs/unperm/C_*.csv
+       single students: D 0.8773, E 0.8685 (colleague's PC, checked: predicted on the restored test); the 3 + prior
+       (C_students3-T1u-prior) 0.8742. The prior match's main change on the restored test: class 0 +1.1 pp
 - Still to do: the holdout read once; select the two final files on Kaggle.
 
 
@@ -34,9 +38,12 @@ Words used below
 ======================================================================
   file / run                              what                                                   val      LB
   COLOUR FIX (12-08 evening)
-  unperm/A_students3-unperm-prior         the 3 students on the restored test, prior              -        pending
+  student-cnx-T1u (single)                st-D re-distilled from T1u on the restored test, argmax -        0.8773  BEST
+  unperm/A_students3-unperm-prior         the 3 students on the restored test, prior              -        0.8759
+  unperm/C_students3-T1u-prior            the 3 T1u students, prior                               -        0.8742
+  student-eupe-T1u (single)               st-E re-distilled from T1u (colleague's PC), argmax     -        0.8685
   DISTILLED STUDENTS (full retrains, teacher T1 on test)
-  ens-3fam-aux/ens-students3-prior        st-D | st-V | st-E + prior                              -        0.8648  BEST
+  ens-3fam-aux/ens-students3-prior        st-D | st-V | st-E + prior                              -        0.8648
   ens-3fam-aux/ens-students-cnxBL-prior   (st-D + st-ConvNeXt-L) | st-V | st-E + prior            -        0.8640
   ens-3fam-aux/ens-students3              st-D | st-V | st-E, c7                                  -        0.8617
   ens-3fam-aux/ens-teacher+students       each family: teacher member + its student, c7           -        0.8605
@@ -98,8 +105,15 @@ Words used below
 TEST COLOUR TRAP (12-08 evening) -> restore the channel order of the test images before predicting
 - 35% of test: RGB channels in one of the 5 wrong orders (~7% each); train: natural. Details and the detector:
   dataset_findings.txt §2d. On val, new-baseline 70% loses 0.051 under shuffled channels (0.839 -> 0.759-0.827).
-- The constant val-LB gap of every model (~0.02: cnx_eupe 0.868 / 0.845, ens-3fam 0.874 / 0.852) is about the size
-  of this trap (~0.018 expected), and the class-7 excess on test may come from it -> recheck after the fix.
+- LB: the same 3 students, restored test, 0.8648 -> 0.8759 (+0.011; expected +0.01..0.018). No retraining: each
+  test image is put back in RGB order before predicting (scripts/unpermute_test.py + predict_saved.py).
+- Labels changed vs 0.8648: 744 (5.0%) = 524 on the restored images (10.1% of them) + 220 on the untouched ones (2.3%:
+  only the prior multipliers moved; their probabilities are identical). Mean max prob on the restored images
+  0.802 -> 0.829 (untouched: 0.835) = the models are as sure on them as on the natural ones.
+- It explains the class-7 excess: before the prior match, class 7 = 15.3% of test -> 14.8% (= train) after the
+  restore. By order: RBG 18.3 -> 15.0%, GBR 17.0 -> 14.0%; BRG 17.4 -> 17.0% (still ~2 SE high).
+- The constant val-LB gap of every model (~0.02: cnx_eupe 0.868 / 0.845, ens-3fam 0.874 / 0.852) was about the size
+  of this trap (~0.018 expected).
 - Not channel-shuffle augmentation: colour is a class cue, and every model would need retraining.
 
 COLLEAGUE'S 5-FOLD EUPE RUN (cv5_eupe_pl, runs/20261207-180544_cv5_eupe_pl_f0) -> not a new family; useful as evidence
@@ -152,8 +166,8 @@ TTA -> 8 exact rotations / flips
 - 16 or 32 views (45 / 22.5 degree steps): val tie for the ensemble (each member +0.002..0.005, NLL -3..4%).
 
 CLASS-7 CORRECTION -> superseded by the prior match
-- Class 7 is predicted on 16-17% of test vs 14.8% in train and 13.9% on val. Not noise, sky, size or centring; maybe
-  the colour trap (above). prob_7 x s: LB +0.0014..+0.003 (two of two); s = 0.6 (= train share) beat 0.5 by +0.0019,
+- Class 7 is predicted on 16-17% of test vs 14.8% in train and 13.9% on val. Not noise, sky, size or centring: the
+  colour trap (above; 14.8% on the restored test). prob_7 x s: LB +0.0014..+0.003 (two of two); s = 0.6 (= train share) beat 0.5 by +0.0019,
   0.7 tied.
 - Class offsets tuned on val: LB worse 8 times of 9 -> only train-share priors. AdaBN (test BatchNorm stats): -0.005.
 

@@ -249,3 +249,6 @@ runs/
 *.pt
 # python scripts/augmentation.py preview
 aug_preview.png
+
+# report
+report/

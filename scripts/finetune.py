@@ -22,7 +22,8 @@
 # output: the same files as train_classifier.py (runs/<time>_<tag>/) and predict_test.py (<run>/full/)
 # backbones: any timm name, "<architecture>.<pretrained tag>" (timm.list_pretrained("convnext*")). The weights are
 #   downloaded once into $HF_HOME (default ~/.cache/huggingface: on the cluster point it to /work). Convnets take
-#   256x256 as is; fixed-size models (ViTs) are built with img_size=256 (timm interpolates the position embeddings).
+#   256x256 as is; fixed-size models (ViTs) are built with img_size=256 (timm interpolates learned position
+#   embeddings; DINOv3 ViTs use RoPE, nothing to interpolate).
 #   No resizing in any case.
 # resume: training (and the retrain on all) save their state after every epoch (<run>/model.pt.state,
 #   <run>/full/model.pt.state; deleted at the end), so a job stopped by the walltime continues from its last finished
