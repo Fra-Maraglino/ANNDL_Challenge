@@ -1,0 +1,114 @@
+AN2DL 2026-27 - MODEL TODO (PyTorch)
+====================================
+Input: dataset_processed/train/ + labels.csv (clean_dataset.ipynb + scripts/copy_clean.py; dataset_findings.txt).
+Runs, LB and what we learned: experiments.txt. Settings one by one: hyperparameters.md.
+Goal: Kaggle LB + the professor's private test set -> trust only honest local scores, no leakage.
+Cleaned 2026-12-07 (long version: docs/backup_2026-12-07.tar.gz). Updated 12-08 evening: test colour trap
+(dataset_findings.txt §2d) and the colour-fix pipeline (§8 below). Deadline 12-08 midnight.
+Legend:  [x] done   [ ] to do   [~] partly   [-] not doing
+
+
+######################################################################
+#                PART 1 - MUST DO                                     #
+######################################################################
+
+1. DATA + SPLIT
+[x] Images -> uint8 (N, 3, 256, 256) in memory; all seeds fixed (scripts/classifier_model.py)
+[x] Stratified 70/20/10 train/val/holdout, split_seed 0 (independent of the training seed). Not grouped: after the
+    dedup no near-duplicates are left (max star map between kept images 0.525 = look-alikes)
+[~] Holdout untouched: stored in run.json + holdout_preds.csv, never printed; read ONCE at the end (experiments.txt)
+[x] Submission = the chosen run retrained on all 2986 images (finetune.py --predict <run>: its lr plan replayed)
+    -> <run>/full/submission.csv; choices stay on the 70/20/10 split
+
+2. PREPROCESSING
+[x] [0, 1] + the pretraining's normalization (ImageNet; check_norm warns otherwise), same for train / val / test
+[x] Test colour channels restored before prediction: 35% of test is channel-shuffled (dataset_findings.txt §2d);
+    scripts/unpermute_test.py -> dataset_processed/test_unperm/ (dataset_original/ untouched)
+[-] Sky subtraction at the input (idea, not tried)
+
+3. SABOTAGE + AUGMENTATION
+[x] Sabotage gain (dataset_findings.txt §2b): ungain (train only) + gain balance; on in the baseline, inert since the
+    dedup (~3 sabotaged images left); gain balance off: no LB effect (CNN)
+[-] Lee denoise of every image (scripts/galaxy_denoise.py): never ablated
+[x] Augmentation (scripts/augmentation.py): 8 rot90/flips, free rotation 0.5, crop 0.5, sky shift 0.5, blur 0.1,
+    jitter 0.5, MixUp off; preview grid: python scripts/augmentation.py -> aug_preview.png. Ablations and
+    literature: hyperparameters.md §5
+[-] Channel-shuffle augmentation: not used, the test images are restored instead (keeps the colour cue); one
+    ablation run (augment vs restore on shuffled val) only for the report
+
+4. CLASS IMBALANCE
+[x] Class weights none (weighted F1 favours big classes: LB +0.021 over sqrt, CNN)
+[-] Oversampling
+
+5. MODEL
+[x] CNN from scratch (GalaxyCNN, 6 conv blocks, 9.4M; memorizes train, best LB 0.7801) -> replaced by fine-tuning
+[x] Fine-tuned pretrained backbones (scripts/finetune.py): DINOv3 ConvNeXt-B (default), EUPE ConvNeXt-B, DINOv3
+    ViT-B; + aux heads 6 vs 7 / class 0 (training only)
+
+6. TRAINING
+[x] Cross-entropy + label smoothing 0.1, AdamW, warmup 3, plateau on val loss, early stop, EMA 0.998 (warmed up)
+[x] Diagnostics per run: run.json, history.csv (val F1 per class per epoch), plots (scripts/plot_run.py)
+[x] Resume a stopped run: finetune.py --resume <run>
+
+7. EVALUATION
+[x] Weighted F1 (Kaggle metric, weights = test class shares, = sklearn average="weighted"); per-class F1 +
+    confusion matrix per run
+[x] TTA x8
+[x] Decision: argmax; val-tuned class offsets lost on the LB 8 of 9 -> only priors: class 7 (class7_scale), then
+    all-class prior match on the submitted files (make_ens.py, shares = train: LB +0.0031)
+[x] Test class shares ~ train (our data = Galaxy10, stratified); class 7 over-predicted on test only -> class7_scale
+    [ ] recheck on the restored test: the excess may come from the shuffled colours (dataset_findings.txt §2d)
+[ ] Holdout read once at the end
+
+8. SUBMISSION
+[x] <run>/full/submission.csv (+ submission_probs.csv for ensembles); 70% probe: --predict <run> --split-model
+[x] Ensemble = equal prob average of full retrains, one per backbone family (make_ens.py); best LB 0.8648 =
+    distilled students + prior match (experiments.txt)
+[~] COLOUR FIX (12-08 evening; one GPU job at a time; logs in runs/unperm/; files A / B / C in runs/unperm/):
+    0. python scripts/unpermute_test.py   (CPU 2 min) -> dataset_processed/test_perm.csv + test_unperm/       [x]
+    1. python scripts/predict_saved.py runs/20261208-student-{cnx,vit,eupe}-T1   (saved models, no training, GPU
+       ~5 min each) -> runs/unperm/<run>/full/submission_probs.csv; make_ens.py on the 3 -> A (students + prior):
+       the LB check of the fix (expected +0.01..0.02 over 0.8648)
+    2. the same for the 5 teacher members (folds 0/1/4 | S3 | vit3e-4) -> make_ens.py --rule c7 --teacher ->
+       runs/teachers/T1u.csv; make_ens.py -> B (teacher + prior)
+    3. students re-distilled from T1u on the restored images (delegable, ~50-70 min each; folders ready):
+       GALAXY_TEST_DIR=$PWD/dataset_processed/test_unperm python scripts/finetune.py --predict
+       runs/20261208-student-<cnx|eupe|vit>-T1u   (without GALAXY_TEST_DIR it distils on the shuffled images)
+       -> make_ens.py -> C (new students + the step-1 ones for the rest) after each
+    Code: uncommitted (scripts/unpermute_test.py, predict_saved.py, make_ens.py, GALAXY_TEST_DIR in classifier_model.py)
+[ ] Final selection on Kaggle (before midnight): two files chosen by evidence, not by the public LB alone
+[ ] Port the pipeline to the final notebook, colour restore included
+[ ] Private test set: in every case first restore the channel order (unpermute_test.py on the new images). The
+    students' gain is transductive (on unseen images one student = a single model, val 0.855 vs teacher 0.868).
+    Find out which case: (a) Kaggle private LB = the rest of the same 14,736 test images -> nothing more to do;
+    (b) new images we get -> restore, run the teachers, distil again (~1 h per student), prior match on the new set;
+    (c) the professor runs our model -> hand in the restore step + the teacher ensemble with fixed multipliers
+    (no students, no test-time prior match)
+
+9. REPORT
+[~] Draft: report/report.tex + report/references.bib (plain LaTeX, main body 3 pages): dataset, pre-processing,
+    E01-E05 (CNN + cleaning, backbones, negative results, ensembles + class 7, distillation + prior match)
+[ ] Add the colour trap (dataset, pre-processing, one experiment with its LB), student IDs / Kaggle names, each
+    member's contribution and AI tools, the hold-out sentence, a pointer to the notebooks
+[ ] Everyone must be able to explain every method (logbook 07/12): star maps, sabotage model, distillation, prior
+    match, colour restore
+
+
+######################################################################
+#                PART 2 - COULD IMPROVE                               #
+######################################################################
+
+[x] Transfer learning: DINOv3 / EUPE ConvNeXt-B, DINOv3 ViT-B, ViT-L and ConvNeXt-L (no gain) -> experiments.txt
+[x] 4th family: ConvNeXt-V2 (val -0.004 as 4th); SigLIP2 ViT-B (run 1: broken start, val 0.824, 4-family val tie;
+    rerun with warmup 3 + lr 1e-4 started well, stopped for the colour fix)
+[x] Ensembles (folds, families): one member per family, equal weights
+[x] Pseudo-labels on test (3 rounds, per-class quota): no visible LB gain on EUPE; P1 used by pl-d
+[x] Soft distillation on test (teacher = the ensemble's probs, one student per family): LB 0.8617 vs 0.8602;
+    + all-class prior match 0.8648 (best before the colour fix); round 2 converged; ConvNeXt-L student no gain
+[x] Speed: cudnn.benchmark no gain (off); amp = fp32 on val (off in the baseline); grad checkpointing for 8 GB
+[-] MixUp (val neutral), AdaBN (-0.005), channel-shuffle augmentation (colour = class cue; test restored instead),
+    CutMix
+[ ] Course logbook suggestions not tried: larger input (upsampled, e.g. 384, or the backbone's pretraining size),
+    RandAugment / TrivialAugment, ensembles of different input sizes, seed spread per setting
+[ ] Not scheduled: soft-F1 loss, mixture of experts, dilated CNN, effective rank per layer, YCbCr input, learned
+    denoiser (Noise2Noise on the duplicate pairs)

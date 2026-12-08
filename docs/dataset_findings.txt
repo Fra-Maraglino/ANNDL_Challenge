@@ -1,0 +1,167 @@
+AN2DL 2026-27 - DATASET PREPARATION + FINDINGS
+==============================================
+Dataset guide (model: an2dl_todo.txt, runs: experiments.txt). Train = 4328 images, test = 14736.
+All cleaning lives in clean_dataset.ipynb: reads dataset_original/ (read-only), writes dataset_processed/labels.csv
+(id, label of the kept images); scripts/copy_clean.py copies those images to dataset_processed/train/.
+Result: 2986 kept, 0:181 1:312 2:445 3:342 4:56 5:345 6:307 7:442 8:240 9:316.
+Cleaned 2026-12-07 (long version: docs/backup_2026-12-07.tar.gz). Updated 12-08 evening: 35% of the TEST images have
+shuffled colour channels (§2d) -> predict on dataset_processed/test_unperm/.
+Legend:  [x] done   [ ] to do   [~] partly done   [-] decided NOT to do
+
+----------------------------------------------------------------------
+1. ALIENS (planted face images)
+----------------------------------------------------------------------
+- 332 in train, none in test. Train dirt comes in packs of 4 consecutive ids: 1 alien + 3 degraded galaxies.
+- Never use test images as negatives: the model would learn train vs test.
+[x] Small CNN alien finder (0 disagreements with 840 hand-labelled rows): 289 hand-marked + 43 predicted = 332 =
+    unusable_files.txt; all marked is_alien = 1 in find_aliens.csv; dropped in the export
+
+----------------------------------------------------------------------
+2. DEGRADED IMAGES = THE SABOTAGE
+----------------------------------------------------------------------
+- ~1000 train images with a lifted gray background, dense grain, clipped cores and coloured halos, 85% in classes
+  2/3/5/6. The degradations come together; the grain is mostly in brightness (Y 6.6 vs Cb/Cr 3.1, 0-255 units).
+
+2b. THE SABOTAGE MODEL (418 pixel-aligned noisy / clean pairs: python scripts/galaxy_denoise.py pairs)
+- noisy = round(255 * clip(g * x + l(g) + n, 0, 1)) / 255, with n ~ N(0, 2.96/255) white, independent per channel,
+  additive; g = brightness gain in two groups (~1.0-1.3 and ~1.7-2.4); l(g) = 0.0063 g - 0.0043.
+  Generator: scripts/sabotage.py (sabotage(); matches the real copies: noise 0.0457 vs 0.0458, sky 71.4 vs 71.3).
+- The visible "noise" is mostly the image's own noise (~3/255 in every copy, the "clean" twin too) times the gain.
+- The gain shows in the sky level (r = 0.999): un-gained train sky = a spike at ~33/255, gained 60-90.
+- Clipped cores on gained images = the gain pushing bright pixels past 1.
+- THE SHORTCUT: gained images were ~25% of train and only in 2/3/5/6, with swapped labels (§5); test has none (2c).
+  After the star-map dedup (§4) only 3 are left.
+
+2c. TRAIN vs TEST
+- Test is cleaner: noise median train 0.0241, test 0.0174. Test has a soft group (7.6%, noise ~0.005) that train
+  lacks (train p1 0.0133) -> blur augmentation (sigma 0.75 brings train to 0.0064).
+- Test sky spreads 15-40/255 (natural), train is a spike at ~33 -> sky-shift augmentation.
+- Test has no sabotage: 4.1% above the 45/255 gate, but their gains are 1.33-1.7 (train gained 1.7-2.5) and their
+  noise is not amplified -> natural bright skies; ungain the train set only.
+- Clipped pixels are normal (>= 20 px at 255 in 94% of un-gained train, 74% of test), but natural clipped cores are
+  small (median 69 px vs 1312 on gained copies) and coloured.
+[-] Drop degraded images in general (kept: usable, and the same kinds of noise appear in test)
+[x] noise_level in the notebook = MAD of the Y high-pass on background pixels (GPU batched)
+[x] ungain() (scripts/sabotage.py): gain from the sky level, divided out. Config.ungain (train only) +
+    AugConfig.gain_balance (gain + ungain round trip on the other classes): removed 2026-12-06, back on in the merged
+    baseline 2026-12-07; inert (3 images). Gain balance off: no LB effect (experiments.txt)
+[-] Soft knee / white-core restore after ungain: colour rings / speckled disks, RMSE to the twin 7.7 -> 13-16
+[ ] Optional: mild gains (g ~1.0-1.3) go undetected (sky 33 x 1.2 ~ 40 is inside test's range)
+[ ] Optional: matched denoiser for the residual ~3/255 noise (non-local means, or Noise2Noise on the pairs)
+
+2d. TEST COLOUR CHANNELS SHUFFLED (the test trap, found 12-08 evening)
+- ~35% of the TEST images have their RGB channels in one of the 5 wrong orders, ~7% each (RBG 7.3, GRB 6.8, GBR 6.7,
+  BRG 6.7, BGR 7.6; natural RGB 64.8%). Train: natural (the detector flags 5 of 2986). Course logbook 01/12: the test
+  pictures "turn, shine, change their coats".
+- Seen as impossible colours: natural grz -> BGR renders keep the middle band (G) between R and B; shuffles that move
+  G to an extreme make green stars / magenta galaxies (G not the middle channel on > 65% of bright pixels: 26.5% of
+  test, 0.5% of train). Copy pairs agree: test_00753 = train_04035 with G <-> B, test_13619 = train_00564 with R <-> B.
+- Cost: new-baseline 70% model on its val images, natural 0.839 vs the 5 shuffles 0.759-0.827 (mean -0.051) ->
+  ~-0.018 expected on the LB (35% of test). The class-7 excess on test may come from it: shuffled-looking test images
+  get 15.6-23.7% class 7 vs 13.6-15.3% on natural-looking ones -> recheck after the fix.
+- Missed until now: colour medians look equal (§10) and val has no shuffled images, so val never showed it.
+[x] scripts/unpermute_test.py (CPU, 2 min): per channel 8 band fingerprints (sky level and noise, bright-pixel and
+    core level, share of bright pixels where the channel is the max / the min, high-pass energy, 99th percentile);
+    gradient boosting learns the 6 orders from the train images (shuffling an image = shuffling the columns), 5-fold
+    CV 98.7% -> dataset_processed/test_perm.csv (164 images with confidence < 0.7) + dataset_processed/test_unperm/
+    (restored; impossible colours 26.5% -> 0.3%). dataset_original/ untouched.
+[~] Predictions on the restored test (saved models, then re-distilled students): an2dl_todo.txt §8; LB pending
+[-] Channel-shuffle augmentation instead: the models would lose the colour cue (§9) and every model would need
+    retraining; restoring keeps the cue. One ablation run (augment vs restore, on shuffled val) for the report
+
+----------------------------------------------------------------------
+3. TOO BRIGHT / GLITCH LINES / OTHER ARTIFACTS
+----------------------------------------------------------------------
+- too_bright (00097, 00211, 00443, 00582): dark sky (~10/255) + clipped core = a different degradation, not the
+  gain. Kept (same in test).
+- Glitch lines: 00386, 01167, 02929, 04254, 03067, 00890, 03598; also in test (test_13315). Test-only big artifacts:
+  test_12044, test_00258, test_08444. train_00113: blue gradient (kept).
+[x] Dropped via find_aliens.csv (column anomaly): blank 03848, 01167, 00644, 03661
+[ ] Optional: glitch lines (count them; augment or fix the border)
+
+----------------------------------------------------------------------
+4. DUPLICATES INSIDE TRAIN
+----------------------------------------------------------------------
+- Images appear 2-6 times as transformed copies (noise, gain, zoom, swapped colours), never rotated or flipped.
+- The thumbnail matcher (32 px gray, cosine; >= 0.985 auto, 0.975-0.985 click review -> duplicate_review.csv)
+  misses the sabotaged copies: the gain puts them at 0.90-0.975, as high as look-alike galaxies.
+- The star map finds them (ungained gray - 17 px blur, positive part, 64 px, cosine = the neighbour stars; linked at
+  >= 0.55 unless reviewed NOT duplicate): >= 0.55 is always the same galaxy, none of the 118 pairs reviewed NOT
+  duplicate reaches it. Every bucket = one clean original + its sabotaged copies (labels always swapped).
+- False links unlinked 2026-12-04 (different galaxies by eye): 03339-03785, 03339-03772, 01683-03845, 00317-02683,
+  03978-04067.
+[x] Buckets: keep the least noisy copy, drop the others (999 copies)
+[x] Split check: max star map between kept images 0.525 (look-alikes) -> plain stratified split. Before the star map
+    151 of 703 val images had their sabotaged twin in train: early val scores were inflated
+[ ] Optional: zoomed copies are missed (multi-scale matching)
+
+----------------------------------------------------------------------
+5. LABEL NOISE: THE SABOTAGE SWAPS THE LABEL
+----------------------------------------------------------------------
+- A sabotaged image carries the neighbour class, both ways: 2 <-> 3, 5 <-> 6 (notebook section 11). Evidence:
+  - buckets with a clean and a sabotaged copy: the sabotaged one has the swapped label, 288 of 288; the 536 kept
+    sabotaged images with a clean twin: all disagree with it on the old labels, all agree after the fix
+  - shape, no labels: axis ratio clean 2 0.90, clean 3 0.66, sabotaged "2" 0.67, sabotaged "3" 0.89; the bar
+    measure swaps 5 / 6 the same way
+  - old-label models predict the given (swapped) label on sabotaged val images 61-75% of the time
+- Test has no sabotaged images -> its labels are the clean ones.
+- Other conflicts, hand labels in label_review.csv (a hand label is final): 00944/02152 -> 6, 01672/03399 -> 6,
+  00284/01821 -> 9. Sabotaged images still kept: 02383 (swap rule -> 5), 04014 (9, as given).
+[x] Swap undone (notebook section 11, FIX_LABELS; labels before the fix: labels_backup.csv)
+[x] LB: the sabotaged copies kept with fixed labels lost 0.025; dropped (star-map dedup) = no loss and an honest val
+    -> the copies are out (experiments.txt)
+[-] Relabeling beyond the sabotage (cleanlab / kNN): the hard val images look partly mislabelled, but the test labels
+    share that noise (experiments.txt, CLASS 0 = LABEL CEILING)
+
+----------------------------------------------------------------------
+6. TRAIN COPIES OF TEST IMAGES (leakage)
+----------------------------------------------------------------------
+- Mild train/test shift (adversarial AUC ~0.66).
+- Confirmed test duplicates in train: 02893, 00101, 01952, 04165, 00471, 00175, 04035 (test twin shuffled, §2d) + 2 sabotaged
+  copies of them (01835, 02737). 04067 is NOT one (12-08 by eye: a look-alike elliptical of test_02223, other
+  neighbour stars; dropped anyway in the export).
+[x] Dropped with their whole buckets (column bucket_with_test: 13 images)
+[x] Train vs ALL test, 12-08 (scratch script, CPU: thumbnail + star map of section 8, best of 8 orientations, all
+    4,328 train images x 14,736 test): re-finds every known copy (thumb >= 0.957; star >= 0.87). Kept images: 2 more
+    copies, both test twins channel-shuffled (§2d), still in labels.csv: 00564 (label 0) = test_13619, 02334 (label 3) = test_13366
+    (thumb 1.000 / 0.999, star 0.996 / 0.987). The rest is look-alikes by eye: star <= 0.62 (rotated galaxies of the
+    same shape), thumb 0.975-0.99 with star < 0.4 (smooth ellipticals). Effect: 2 of 14,736 test labels (~0.0001).
+[ ] User: in clean_dataset.ipynb CONFIRMED_TEST_DUPS add 00564, 02334 and remove 04067 (at the fresh-kernel re-run)?
+    labels.csv changes -> a new split for later runs; the submitted full retrains keep the 2 copies
+
+----------------------------------------------------------------------
+7. EXPORT + CLASS BALANCE
+----------------------------------------------------------------------
+- Drops per column (an image can be in several): aliens 332, anomaly 4, bucket 999, bucket_with_test 13 -> 2986 kept
+  (class counts in the header).
+- Class 4 = 56 images (~11 in val): its F1 is noisy.
+[x] The notebook writes only labels.csv (section 12); scripts/copy_clean.py copies those images to train/
+[ ] Re-run the notebook end to end in a FRESH kernel (the noise_train cache only checks the length), then copy_clean.py
+[ ] Sanity-check script: no bucket_with_test id in labels.csv, expected class counts
+
+----------------------------------------------------------------------
+8. HOUSEKEEPING
+----------------------------------------------------------------------
+[x] Leftover tmp scripts / csvs deleted; notebook trimmed to the cleaning pipeline (widgets commented out)
+[ ] Commit labels.csv + labels_backup.csv (allowed in .gitignore); cleaning.csv is no longer written: git rm or keep (user)
+
+----------------------------------------------------------------------
+9. CLASS SIGNALS BEYOND SHAPE (2026-12-02, after ungain)
+----------------------------------------------------------------------
+- Colour: smooth 1/2/3/4/9 redder (galaxy R/B 1.20-1.31), spirals / disturbed 0/5/6/7/8 bluer (1.02-1.06). Colour
+  alone: weighted F1 0.19 (chance 0.12) -> no channel swap / colour jitter; MixUp must not blend colours. The same
+  cue is why the shuffled test channels hurt (§2d).
+- Size alone 0.15; colour + size 0.22.
+
+----------------------------------------------------------------------
+10. DATASET IDENTITY + TRAIN vs TEST GEOMETRY (2026-12-06, 800 train + 800 test images)
+----------------------------------------------------------------------
+- Our data = Galaxy10 DECaLS (public: 17,736 images 256x256, Galaxy Zoo labels, same 10 classes in the same order):
+  2986 + 14,736 = 17,722, class shares equal to 0.1%. Its public labels and Zoobot (trained on Galaxy Zoo DECaLS
+  votes) contain the test labels -> never used (leakage).
+- Radius 5/25/50/75/95%: train 20/29/37/48/65 px, test 20/28/37/47/64 -> no size shift; per-class medians 26-48 px
+  -> size is a class cue: no zoom-out, no stretch.
+- Centring: train median 1.6 px (95%: 6.0), test 2.1 (95%: 17.7) -> both centred, no translation.
+- Colours: R/G and B/G medians within 0.04, but 35% of test is channel-shuffled (§2d): the medians hid it.
+- Saturated cores: 99% of train images (median ~100 px at 255), 80% of test -> brightness / contrast x0.9 makes flat
+  plateaus that no real image has.

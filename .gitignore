@@ -235,7 +235,9 @@ dataset_processed/*
 !dataset_processed/pseudo_labels.csv
 
 # docs folder 
-docs/
+docs/*
+!docs/todo.txt
+!docs/dataset_findings.txt
 
 # project outputs, re-created by the scripts (gitignore comments must be on their own line)
 # training runs: weights, plots, predictions, submissions
