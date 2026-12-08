@@ -12,6 +12,8 @@
 #         python scripts/class0_fusion.py runs/<fold0> ... runs/<fold4> --output runs/<target>/class0_fusion.json
 #         python scripts/finetune.py --tag dino_faststop --early_stopping_patience 12
 #         python scripts/finetune.py --predict runs/<run>            full retrain + submission of a finished run
+#         python scripts/finetune.py --predict runs/<student>  a finished run's config + "distill": runs/teachers/T1.csv
+#                                    (+ soft targets on the test images: README, distillation)
 #         python scripts/finetune.py --predict runs/<run> --split-model   csv from the run's 70% model (LB probe)
 #         python scripts/finetune.py --resume runs/<run> [--full]    continue a training stopped mid-way (walltime)
 #         python scripts/finetune.py --predict runs/<run> --retrain-epochs 70   retrain on all replays only the first
@@ -46,7 +48,8 @@ import predict_test
 import train_classifier
 from augmentation import NATIVE, AugConfig
 from classifier_model import (CLASS0_HARD_NEGATIVE_CLASSES, Config, class_weights, ema_avg, from_saved,
-                              make_optimizer, make_scheduler, run_epoch)
+                              make_optimizer, make_scheduler, masked_class_subset_loss, masked_pair_loss,
+                              one_vs_rest_loss, run_epoch)
 from train_classifier import add_flags, build
 
 
@@ -59,9 +62,8 @@ class FTConfig(Config):
     only; the standard inference remains 10-class, with an optional OOF-calibrated class-0 fusion. The optional
     hard-negative head distinguishes class 0 from 2/4/5/7. Early stopping uses the selection metric after warmup.
     channels / pool are CNN-only: ignored by the backbone."""
-    backbone: str = "convnext_base.dinov3_lvd1689m"  # timm name: DINOv3 ViT-B/16 (self-supervised, relies on
-                                         # shape more than ImageNet CNNs), pretrained at 256 = our size: 16x16
-                                         # patches, nothing resized or cropped. Weights: DINOv3 license, not gated
+    backbone: str = "convnext_base.dinov3_lvd1689m"  # timm name: DINOv3 ConvNeXt-B (self-supervised; beat EUPE
+                                         # and ViT-B here). Takes 256x256 as is. Weights: DINOv3 license, not gated
     pretrained: bool = True              # False: same architecture from random weights (sanity check only)
     drop_path: float = 0.1               # stochastic depth (timm drop_path_rate); Config.dropout = dropout before the head
     lr: float = 1e-5                     # lr of the head (= of every layer with layer_decay 1); history.csv "lr", the
@@ -77,7 +79,7 @@ class FTConfig(Config):
     grad_checkpointing: bool = False     # recompute each block's activations in the backward pass instead of storing
                                          # them: far less GPU memory, ~30% more time, SAME results (checked: equal
                                          # outputs and gradients, drop_path included). For a shared / small GPU
-    num_workers: int =6                # images are in memory: workers only index + collate
+    num_workers: int = 6                 # images are in memory: workers only index + collate
     plateau_patience: int = 5
     plateau_factor: float = 0.3          # default
     plateau_threshold: float = 0.001     # default
@@ -88,8 +90,15 @@ class FTConfig(Config):
     pair_aux_weight: float = 0.30      # training-only 6-vs-7 objective; 0 preserves standard 10-class training
     class0_aux_weight: float = 0.25    # training-only class-0-vs-rest objective; 0 preserves standard training
     class0_hard_neg_weight: float = 0.0  # training-only class 0 vs 2/4/5/7 objective
+    main_pair_weight: float = 0.0      # extra CE on the MAIN head's own logits of each pair below, on the images of that
+                                       # pair only: a penalty for confusing a with b (no extra head; training only)
+    main_pairs: str = "6-7,0-7"        # pairs a-b, comma-separated
     early_stopping_patience: int = 15
     early_stopping_min_delta: float = 0.001
+    class_weighting: str = "none"        # weighted F1 favours the big classes: none beat sqrt on the LB (+0.021, CNN)
+    class7_scale: float = 0.5            # the run's submission.csv: prob_7 x 0.5 (class 7 is over-predicted on test only:
+                                         # 16-17% vs 14.8% in train). submission_probs.csv stays raw; the files we
+                                         # submit come from make_ens.py (all-class prior match)
 
 
 @dataclass
@@ -131,20 +140,7 @@ class PairAuxiliaryModel(nn.Module):
 
 def build_backbone(cfg: FTConfig):
     """timm backbone with a new cfg.num_classes head (random), pretrained weights everywhere else."""
-    if not np.isfinite(cfg.pair_aux_weight) or cfg.pair_aux_weight < 0:
-        raise ValueError("pair_aux_weight must be finite and non-negative")
-    if not np.isfinite(cfg.class0_aux_weight) or cfg.class0_aux_weight < 0:
-        raise ValueError("class0_aux_weight must be finite and non-negative")
-    if not np.isfinite(cfg.class0_hard_neg_weight) or cfg.class0_hard_neg_weight < 0:
-        raise ValueError("class0_hard_neg_weight must be finite and non-negative")
-    if cfg.pair_aux_weight > 0 and cfg.num_classes <= 7:
-        raise ValueError("the 6-vs-7 auxiliary objective requires at least 8 classes")
-    if cfg.class0_aux_weight > 0 and cfg.num_classes < 2:
-        raise ValueError("the class-0-vs-rest auxiliary objective requires at least 2 classes")
-    if cfg.class0_hard_neg_weight > 0 and cfg.num_classes <= max(CLASS0_HARD_NEGATIVE_CLASSES):
-        raise ValueError(
-            "the class-0 hard-negative objective requires classes "
-            f"{CLASS0_HARD_NEGATIVE_CLASSES}")
+    check_ft_config(cfg)
     kw = dict(pretrained=cfg.pretrained, num_classes=cfg.num_classes, drop_rate=cfg.dropout,
               drop_path_rate=cfg.drop_path)
     try:
@@ -242,11 +238,85 @@ def early_stopping_improved(value, best, metric, min_delta):
     return value > best + min_delta
 
 
-def validate_early_stopping_config(cfg):
+AUX_WEIGHTS = ("pair_aux_weight", "class0_aux_weight", "class0_hard_neg_weight")   # one per auxiliary head
+
+
+def check_ft_config(cfg):
+    """Fail early (before any data is loaded) on settings that cannot work."""
+    for name in AUX_WEIGHTS:
+        if not np.isfinite(getattr(cfg, name)) or getattr(cfg, name) < 0:
+            raise ValueError(f"{name} must be finite and non-negative")
+    if cfg.pair_aux_weight > 0 and cfg.num_classes <= 7:
+        raise ValueError("the 6-vs-7 auxiliary objective requires at least 8 classes")
+    if cfg.class0_hard_neg_weight > 0 and cfg.num_classes <= max(CLASS0_HARD_NEGATIVE_CLASSES):
+        raise ValueError(f"the class-0 hard-negative objective requires classes {CLASS0_HARD_NEGATIVE_CLASSES}")
     if cfg.early_stopping_patience < 1:
         raise ValueError("early_stopping_patience must be at least 1")
     if not np.isfinite(cfg.early_stopping_min_delta) or cfg.early_stopping_min_delta < 0:
         raise ValueError("early_stopping_min_delta must be finite and non-negative")
+    selection_key(0.0, 0.0, 0.0, cfg.selection_metric)             # raises on an unknown metric
+
+
+def make_losses(cfg, model, train_labels):
+    """-> (loss_fn, train_loss_fn, aux_terms), all with the class weights of the labelled train images.
+    loss_fn: cross-entropy + label smoothing: the val loss (the plateau schedule reads it).
+    train_loss_fn: loss_fn + the main-head pair penalty (main_pair_weight > 0), split for distillation (distill):
+      labelled rows -> the loss above, teacher rows -> soft cross-entropy on the teacher's probs (no class weights,
+      no smoothing), each part x its share of the batch (= a per-image mean), the teacher part x distill_weight.
+    aux_terms: (weight, index in model.forward_with_aux's output, term) per auxiliary head (run_epoch)."""
+    for name, classes in zip(AUX_WEIGHTS, [(6, 7), (0,), CLASS0_HARD_NEGATIVE_CLASSES]):
+        if getattr(cfg, name) > 0 and not np.isin(classes, train_labels).all():
+            raise ValueError(f"{name} > 0 needs training images of the classes {classes}")
+    w = class_weights(train_labels, cfg.num_classes, cfg.class_weighting).to(cfg.device)
+    ce = lambda weight: nn.CrossEntropyLoss(weight=weight, label_smoothing=cfg.label_smoothing)
+    loss_fn = train_loss_fn = ce(w)
+
+    if cfg.main_pair_weight > 0:                  # extra CE on the main head's logits of a and b, on their images
+        pairs = [tuple(int(c) for c in p.split("-")) for p in cfg.main_pairs.split(",")]
+
+        def train_loss_fn(logits, y):
+            loss = loss_fn(logits, y)
+            for a, b in pairs:
+                m = (y == a) | (y == b)
+                if m.any():
+                    loss = loss + cfg.main_pair_weight * nn.functional.cross_entropy(
+                        logits[m][:, [a, b]], (y[m] == b).long(), weight=w[[a, b]],
+                        label_smoothing=cfg.label_smoothing)
+            return loss
+
+    if cfg.distill:
+        hard_loss_fn = train_loss_fn
+
+        def train_loss_fn(logits, y, soft=None):
+            if soft is None:
+                return hard_loss_fn(logits, y)
+            lab = soft[:, 0].isnan()                  # labelled rows: no teacher probs (NaN)
+            loss = logits.new_zeros(())
+            if lab.any():
+                loss = loss + hard_loss_fn(logits[lab], y[lab]) * lab.float().mean()
+            if not lab.all():
+                soft_ce = -(soft[~lab] * logits[~lab].log_softmax(1)).sum(1).mean()
+                loss = loss + cfg.distill_weight * (~lab).float().mean() * soft_ce
+            return loss
+
+    aux_terms = []
+    if cfg.pair_aux_weight > 0:                   # 6 vs 7, on the images of those two classes
+        pair_fn = ce(w[[6, 7]])
+        aux_terms.append((cfg.pair_aux_weight, 1, lambda lg, y: masked_pair_loss(lg, y, pair_fn)))
+    if cfg.class0_aux_weight > 0:                 # class 0 vs the rest, every image
+        class0_fn = ce(class_weights((train_labels == 0).astype(np.int64), 2, cfg.class_weighting).to(cfg.device))
+        aux_terms.append((cfg.class0_aux_weight, 2, lambda lg, y: one_vs_rest_loss(lg, y, 0, class0_fn)))
+    if cfg.class0_hard_neg_weight > 0:            # class 0 vs 2 / 4 / 5 / 7, on the images of those classes
+        classes = np.asarray(CLASS0_HARD_NEGATIVE_CLASSES)
+        local = np.searchsorted(classes, train_labels[np.isin(train_labels, classes)])
+        hard_fn = ce(class_weights(local, len(classes), cfg.class_weighting).to(cfg.device))
+        aux_terms.append((cfg.class0_hard_neg_weight, 3,
+                          lambda lg, y: masked_class_subset_loss(lg, y, CLASS0_HARD_NEGATIVE_CLASSES, hard_fn)))
+    heads = {1: "pair_head", 2: "class0_head", 3: "class0_hard_neg_head"}
+    missing = [heads[i] for _, i, _ in aux_terms if getattr(model, heads[i], None) is None]
+    if missing:
+        raise TypeError(f"the model lacks {missing}: build it with build_backbone(cfg)")
+    return loss_fn, train_loss_fn, aux_terms
 
 
 def fit_resumable(model, train_loader, val_loader, cfg, gpu_aug=None, ckpt="model.pt", on_epoch=None, lr_plan=None):
@@ -262,63 +332,13 @@ def fit_resumable(model, train_loader, val_loader, cfg, gpu_aug=None, ckpt="mode
     if lr_plan is not None and RETRAIN_EPOCHS is not None and RETRAIN_EPOCHS < len(lr_plan):
         tqdm.write(f"lr plan cut to its first {RETRAIN_EPOCHS} of {len(lr_plan)} epochs (--retrain-epochs)")
         lr_plan = lr_plan[:RETRAIN_EPOCHS]
-    if not np.isfinite(cfg.pair_aux_weight) or cfg.pair_aux_weight < 0:
-        raise ValueError("pair_aux_weight must be finite and non-negative")
-    if not np.isfinite(cfg.class0_aux_weight) or cfg.class0_aux_weight < 0:
-        raise ValueError("class0_aux_weight must be finite and non-negative")
-    if not np.isfinite(cfg.class0_hard_neg_weight) or cfg.class0_hard_neg_weight < 0:
-        raise ValueError("class0_hard_neg_weight must be finite and non-negative")
-    validate_early_stopping_config(cfg)
+    check_ft_config(cfg)
     train_labels = np.asarray(train_loader.dataset.labels)
-    if cfg.pair_aux_weight > 0 and (
-        cfg.num_classes <= 7 or not np.isin((6, 7), train_labels).all()
-    ):
-        raise ValueError("the 6-vs-7 auxiliary objective requires training examples for both classes")
-    if cfg.class0_aux_weight > 0 and (
-        cfg.num_classes < 2 or not (train_labels == 0).any() or not (train_labels != 0).any()
-    ):
-        raise ValueError("the class-0-vs-rest auxiliary objective requires class 0 and nonzero training labels")
-    hard_negative_classes = np.asarray(CLASS0_HARD_NEGATIVE_CLASSES)
-    if cfg.class0_hard_neg_weight > 0 and (
-        cfg.num_classes <= hard_negative_classes.max()
-        or not np.isin(hard_negative_classes, train_labels).all()
-    ):
-        raise ValueError(
-            "the class-0 hard-negative objective requires training examples for classes "
-            f"{CLASS0_HARD_NEGATIVE_CLASSES}")
+    soft = train_loader.dataset.soft                # distillation: class weights / checks on the labelled rows only
+    if soft is not None:
+        train_labels = train_labels[torch.isnan(soft[:, 0]).numpy()]
     model.to(cfg.device)
-    w = class_weights(train_labels, cfg.num_classes, cfg.class_weighting).to(cfg.device)
-    loss_fn = nn.CrossEntropyLoss(weight=w, label_smoothing=cfg.label_smoothing)
-    auxiliary_loss_fn = None
-    class0_auxiliary_loss_fn = None
-    class0_hard_negative_loss_fn = None
-    if cfg.pair_aux_weight > 0:
-        pair_weights = w[[6, 7]]
-        auxiliary_loss_fn = nn.CrossEntropyLoss(weight=pair_weights, label_smoothing=cfg.label_smoothing)
-        if not isinstance(model, PairAuxiliaryModel) or model.pair_head is None:
-            raise TypeError("model must include the 6-vs-7 auxiliary head when pair_aux_weight is positive")
-    if cfg.class0_aux_weight > 0:
-        binary_labels = (train_labels == 0).astype(np.int64)
-        class0_weights = class_weights(binary_labels, 2, cfg.class_weighting).to(cfg.device)
-        class0_auxiliary_loss_fn = nn.CrossEntropyLoss(
-            weight=class0_weights, label_smoothing=cfg.label_smoothing)
-        if not isinstance(model, PairAuxiliaryModel) or model.class0_head is None:
-            raise TypeError("model must include the class-0 auxiliary head when class0_aux_weight is positive")
-    if cfg.class0_hard_neg_weight > 0:
-        selected = np.isin(train_labels, hard_negative_classes)
-        local_labels = np.searchsorted(hard_negative_classes, train_labels[selected])
-        hard_negative_weights = class_weights(
-            local_labels, len(hard_negative_classes), cfg.class_weighting).to(cfg.device)
-        class0_hard_negative_loss_fn = nn.CrossEntropyLoss(
-            weight=hard_negative_weights, label_smoothing=cfg.label_smoothing)
-        if not isinstance(model, PairAuxiliaryModel) or model.class0_hard_neg_head is None:
-            raise TypeError("model must include the class-0 hard-negative head when its weight is positive")
-    if cfg.pair_aux_weight > 0 or cfg.class0_aux_weight > 0 or cfg.class0_hard_neg_weight > 0:
-        if not isinstance(model, PairAuxiliaryModel):
-            raise TypeError("model must include auxiliary heads when an auxiliary weight is positive")
-        auxiliary_forward = model.forward_with_aux
-    else:
-        auxiliary_forward = None
+    loss_fn, train_loss_fn, aux_terms = make_losses(cfg, model, train_labels)
     opt = make_ft_optimizer(model, cfg)
     base_lr = lambda: opt.param_groups[0]["lr"] / lr_scale(opt.param_groups[0])   # = cfg.lr's role (head lr)
     plateau = cfg.scheduler == "plateau"
@@ -331,7 +351,6 @@ def fit_resumable(model, train_loader, val_loader, cfg, gpu_aug=None, ckpt="mode
     ema = AveragedModel(model, multi_avg_fn=ema_avg(cfg.ema), use_buffers=True) if cfg.ema > 0 else None
     scored = model if ema is None else ema.module   # the weights that will be kept
     assert val_loader is not None or lr_plan is not None or not plateau, "plateau needs val (or an lr_plan to replay)"
-    selection_key(0.0, 0.0, 0.0, cfg.selection_metric)
     best_key, best_epoch, best_file = (float("-inf"), float("-inf")), 0, None
     early_best, early_bad_epochs = None, 0
     hist, start = [], 0
@@ -368,11 +387,8 @@ def fit_resumable(model, train_loader, val_loader, cfg, gpu_aug=None, ckpt="mode
         elif plateau and ep < cfg.warmup_epochs:    # warmup by hand: ReduceLROnPlateau only lowers the lr
             for g in opt.param_groups: g["lr"] = cfg.lr * (ep + 1) / cfg.warmup_epochs * lr_scale(g)
         tag = f"ep {ep + 1}/{n_epochs}"
-        tr_loss, tr_m, _, _ = run_epoch(
-            model, train_loader, loss_fn, cfg.device, opt, gpu_aug, cfg.amp, f"{tag} train", ema,
-            cfg.pair_aux_weight, auxiliary_loss_fn, auxiliary_forward,
-            cfg.class0_aux_weight, class0_auxiliary_loss_fn,
-            cfg.class0_hard_neg_weight, class0_hard_negative_loss_fn)
+        tr_loss, tr_m, _, _ = run_epoch(model, train_loader, train_loss_fn, cfg.device, opt, gpu_aug, cfg.amp,
+                                        f"{tag} train", ema, aux_terms)
         lr = base_lr()                          # lr used in this epoch (the head's: the plan the replay scales back)
         row, msg = dict(epoch=ep + 1, train_loss=tr_loss, train_f1=tr_m), f"ep {ep + 1:3d}  train loss/F1 {tr_loss:.3f}/{tr_m:.3f}"
         is_best = False
@@ -479,8 +495,7 @@ def main(argv=None):
     global RETRAIN_EPOCHS
     RETRAIN_EPOCHS = args.retrain_epochs
     cfg, acfg = build(FTConfig, args), build(FTAugConfig, args)
-    selection_key(0.0, 0.0, 0.0, cfg.selection_metric)
-    validate_early_stopping_config(cfg)
+    check_ft_config(cfg)
     if args.predict:                     # the run's own settings come from its run.json
         return predict_test.predict_run(args.predict, cfg.device, split_model=args.split_model)
     if args.resume:                      # same folder, same settings (train_once checks config.json)

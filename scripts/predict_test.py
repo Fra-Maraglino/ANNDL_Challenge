@@ -15,10 +15,12 @@
 #   same Config/AugConfig and seed as the run, same number of epochs with the SAME lr in every epoch (the run's
 #   history.csv "lr" replayed: without val nothing can drive the plateau), final weights kept like the run.
 #   Class weights and gain-balance p come from all the images. 3522 = 55 x 64 + 2: the last, 2-image batch is
-#   dropped each epoch (shuffled: different images each time), it would put 2-image statistics into BatchNorm
+#   dropped each epoch (shuffled: different images each time), it would put 2-image statistics into BatchNorm.
+#   The run's pseudo-labels (its pseudo_labels.csv) and distillation teacher (cfg.distill) join as in the run.
+#   Ensembles of several runs' submission_probs.csv + the all-class prior match: scripts/make_ens.py
 # output (in <run>/full/, or in <run>/ with --split-model):
 #   model.pt, history.csv (train loss/F1 + lr per epoch), info.json   retrain only
-#   submission.csv        id,label in the order of sample_submission.csv (argmax)
+#   submission.csv        id,label in the order of sample_submission.csv (argmax after prob_7 x class7_scale)
 #   submission_bias.csv   the same with the run's decision_bias (per-class offsets tuned on the 70% model's val;
 #                         submit it only if the holdout improves with it: --holdout, at the end)
 #   submission_probs.csv  id, prob_0..9 (plus class0_aux_prob when the binary head exists)
@@ -38,9 +40,9 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from augmentation import AugConfig, GalaxyAugment, gain_balance_p
-from classifier_model import (LEGACY, ROOT, Config, GalaxyCNN, add_pseudo, apply_bias, apply_class0_fusion, fit,
-                              from_saved, load_processed, make_test_loader, predict, prob_table, seed_everything,
-                              to_loader)
+from classifier_model import (LEGACY, ROOT, Config, GalaxyCNN, add_distill, add_pseudo, apply_bias,
+                              apply_class0_fusion, fit, from_saved, load_processed, make_test_loader,
+                              predict_columns, prob_table, seed_everything, to_loader)
 from train_classifier import env_info, git_info
 
 SAMPLE_SUB = os.path.join(ROOT, "dataset_original", "sample_submission.csv")
@@ -76,6 +78,12 @@ def write_submission(ids, labels, path):
     sub["label"] = sub["label"].astype(int)
     sub.to_csv(path, index=False)
     return sub
+
+
+def decide(probs, cfg):
+    """Test labels: argmax after the class-7 prior correction (prob_7 x cfg.class7_scale; 1 = plain argmax)."""
+    scale = np.ones(probs.shape[1]); scale[7] = cfg.class7_scale
+    return (probs * scale).argmax(1)
 
 
 def show_holdout(run_dir):
@@ -125,8 +133,10 @@ def train_full(run_dir, cfg: Config, acfg: AugConfig):
         cfg.pseudo = os.path.join(run_dir, "pseudo_labels.csv")
     n_labelled = len(df)
     df, images = add_pseudo(df, images, cfg, df)
+    n_pseudo = len(df) - n_labelled
+    df, images, soft = add_distill(df, images, cfg)
     loader = to_loader(images, df["label"].to_numpy(), cfg, True, ids=df["id"].tolist(),
-                       gained=df["gained"].to_numpy(), drop_last=True)
+                       gained=df["gained"].to_numpy(), drop_last=True, soft=soft)
     d = loader.dataset
     gain_p = gain_balance_p(d.labels, d.gained, cfg.num_classes) if acfg.gain_balance else None
     aug = GalaxyAugment(acfg, gain_p, undo=cfg.ungain).to(cfg.device)
@@ -136,10 +146,11 @@ def train_full(run_dir, cfg: Config, acfg: AugConfig):
                   on_epoch=lambda h: h.to_csv(hist_csv, index=False), lr_plan=lr_plan)
     info = {"source_run": run_dir, "started": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t0)),
             "duration_s": round(time.time() - t0, 1), "git": git_info(), "env": env_info(cfg.device),
-            "data": {"n_images": len(df), "n_pseudo": len(df) - n_labelled,
+            "data": {"n_images": len(df), "n_pseudo": n_pseudo, "n_distill": len(df) - n_labelled - n_pseudo,
+                     "distill": cfg.distill,
                      "class_counts": np.bincount(d.labels, minlength=cfg.num_classes).tolist(),
                      "gained_share": float(d.gained.mean()), "gain_balance_p": gain_p,
-                     "batches_per_epoch": len(loader), "dropped_per_epoch": len(df) % cfg.batch_size},
+                     "batches_per_epoch": len(loader), "dropped_per_epoch": len(loader.sampler) % cfg.batch_size},
             "epochs": len(lr_plan), "final_train_loss": float(hist["train_loss"].iloc[-1])}
     with open(os.path.join(out, "info.json"), "w") as f:
         json.dump(info, f, indent=2, default=str)
@@ -172,19 +183,9 @@ def predict_run(run_dir, device, loader=None, split_model=False, adabn=False):
     if loader is None: _, loader = make_test_loader(cfg)         # test images are read once per call
     ids, aug, name = loader.dataset.ids, GalaxyAugment(acfg).to(device), "submission_adabn" if adabn else "submission"
     if adabn: adapt_bn(model, loader, aug, device)
-    has_class0_aux = getattr(model, "class0_head", None) is not None
-    if has_class0_aux:
-        prediction = predict(model, loader, aug, device, cfg.amp, cfg.tta, return_class0_aux=True)
-        if not isinstance(prediction, tuple):
-            raise TypeError("predict did not return class-0 auxiliary scores for a model with that head")
-        probs, class0_aux_prob = prediction
-        extra_prob_cols = {"class0_aux_prob": class0_aux_prob}
-    else:
-        prediction = predict(model, loader, aug, device, cfg.amp, cfg.tta)
-        if isinstance(prediction, tuple):
-            raise TypeError("predict returned unexpected class-0 auxiliary scores")
-        probs, class0_aux_prob, extra_prob_cols = prediction, None, {}
-    sub = write_submission(ids, probs.argmax(1), os.path.join(folder, f"{name}.csv"))
+    probs, extra_prob_cols = predict_columns(model, loader, aug, device, cfg.amp, cfg.tta)
+    class0_aux_prob = extra_prob_cols.get("class0_aux_prob")
+    sub = write_submission(ids, decide(probs, cfg), os.path.join(folder, f"{name}.csv"))
     prob_table(ids, probs, **extra_prob_cols).to_csv(
         os.path.join(folder, f"{name}_probs.csv" if adabn else "submission_probs.csv"), index=False)
     share = lambda labels: np.round(np.bincount(labels, minlength=probs.shape[1]) / len(labels), 3).tolist()
@@ -201,7 +202,7 @@ def predict_run(run_dir, device, loader=None, split_model=False, adabn=False):
             probs, class0_aux_prob, calibration["weight"], calibration.get("bias", 0.0))
         fused_name = "submission_class0_fusion_adabn.csv" if adabn else "submission_class0_fusion.csv"
         fused_path = os.path.join(folder, fused_name)
-        fused_sub = write_submission(ids, fused_probs.argmax(1), fused_path)
+        fused_sub = write_submission(ids, decide(fused_probs, cfg), fused_path)
         extra_cols = {"class0_aux_prob": class0_aux_prob}
         prob_name = fused_name.removesuffix(".csv") + "_probs.csv"
         prob_table(ids, fused_probs, **extra_cols).to_csv(os.path.join(folder, prob_name), index=False)

@@ -40,8 +40,8 @@ import torch
 
 from augmentation import STRESS, AugConfig, GalaxyAugment, gain_balance_p
 from classifier_model import (ROOT, Config, GalaxyCNN, apply_bias, count_params, evaluate, f1_scores, fit, from_dict,
-                              from_saved, make_loaders, predict, prob_table, seed_everything, test_like, to_loader,
-                              tune_bias)
+                              from_saved, make_loaders, predict, predict_columns, prob_table, seed_everything,
+                              test_like, to_loader, tune_bias)
 from plot_run import plot_curves, plot_run
 
 RUNS_DIR = os.path.join(ROOT, "runs")
@@ -153,19 +153,7 @@ def train_once(cfg: Config, acfg: AugConfig, tag="", run_dir=None):
     results, probs, C = {}, {}, cfg.num_classes              # all on the FINAL weights
     for name, loader in [("val", va), ("holdout", ho)]:      # holdout: scored once, never used for choices
         y = np.asarray(loader.dataset.labels)
-        has_class0_aux = getattr(model, "class0_head", None) is not None
-        if has_class0_aux:
-            prediction = predict(model, loader, aug, cfg.device, cfg.amp, cfg.tta,
-                                 return_class0_aux=True)
-            if not isinstance(prediction, tuple):
-                raise TypeError("predict did not return class-0 auxiliary scores for a model with that head")
-            p, class0_aux_prob = prediction
-            extra_prediction_cols = {"class0_aux_prob": class0_aux_prob}
-        else:
-            prediction = predict(model, loader, aug, cfg.device, cfg.amp, cfg.tta)
-            if isinstance(prediction, tuple):
-                raise TypeError("predict returned unexpected class-0 auxiliary scores")
-            p, extra_prediction_cols = prediction, {}
+        p, extra_prediction_cols = predict_columns(model, loader, aug, cfg.device, cfg.amp, cfg.tta)
         results[name], probs[name] = evaluate(y, p, C), (p, y)
         g, t = loader.dataset.gained, test_like(loader.dataset, cfg.device)   # test has no sabotaged images
         results[name]["weighted_f1_not_gained"] = f1_scores(y[~g], p[~g].argmax(1), C)[0]
@@ -184,17 +172,13 @@ def train_once(cfg: Config, acfg: AugConfig, tag="", run_dir=None):
     results["decision_bias"] = {"bias": b.round(3).tolist(),
                                 "val_tuned": f1_scores(probs["val"][1], apply_bias(probs["val"][0], b), C)[0],
                                 "holdout": f1_scores(probs["holdout"][1], apply_bias(probs["holdout"][0], b), C)[0]}
-    selection_metric = getattr(cfg, "selection_metric", None)
-    if selection_metric == "accuracy":
-        selected = hist.sort_values(["val_accuracy", "val_loss"], ascending=[False, True]).iloc[0]
-    elif selection_metric == "loss":
-        selected = hist.sort_values(["val_loss", "val_f1"], ascending=[True, False]).iloc[0]
-    elif selection_metric == "f1":
-        selected = hist.sort_values(["val_f1", "val_loss"], ascending=[False, True]).iloc[0]
-    elif selection_metric is None:
+    selection_metric = getattr(cfg, "selection_metric", None)    # fine-tunes: the epoch kept; CNN: None (final)
+    if selection_metric is None:
         selected = hist.loc[hist["val_f1"].idxmax()]
-    else:
-        raise ValueError(f"unsupported selection_metric: {selection_metric!r}; choose accuracy, loss, or f1")
+    else:                                                    # the metric first, the other one breaks ties
+        by = {"accuracy": ["val_accuracy", "val_loss"], "loss": ["val_loss", "val_f1"], "f1": ["val_f1", "val_loss"]}
+        selected = hist.sort_values(by[selection_metric], ascending=[selection_metric == "loss",
+                                                                     selection_metric != "loss"]).iloc[0]
     best_accuracy = hist.loc[hist["val_accuracy"].idxmax()] if "val_accuracy" in hist else None
     best_f1 = hist.loc[hist["val_f1"].idxmax()]
     epoch_results = {

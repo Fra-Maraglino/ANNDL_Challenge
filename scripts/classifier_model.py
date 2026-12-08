@@ -7,7 +7,6 @@ import math
 import os
 import random
 from dataclasses import dataclass, field
-from typing import Callable, Literal, Optional, Tuple, overload
 
 import numpy as np
 import pandas as pd
@@ -35,6 +34,10 @@ class Config:
     data_dir: str = os.path.join(ROOT, "dataset_processed")    # cleaned train set: labels.csv + train/
     test_dir: str = os.path.join(ROOT, "dataset_original", "test")  # read-only
     pseudo: str = ""                     # optional CSV of pseudo-labelled test images; appended to train only
+    distill: str = ""                    # optional CSV id,prob_0..prob_9 (a teacher's probs on test images): those images
+                                         # join train with SOFT targets (soft cross-entropy; aux heads skip them)
+    distill_ratio: float = 1.0           # test images drawn afresh each epoch, x the labelled count (epoch = labelled + these)
+    distill_weight: float = 1.0          # weight of a test image's soft loss vs a labelled image's loss
     ungain: bool = True                  # divide the sabotage gain out of the train images at load (findings §2b);
                                          # test is never touched: its bright skies are natural (noise not amplified)
     num_classes: int = 10
@@ -43,7 +46,8 @@ class Config:
     dropout: float = 0.2
     batch_size: int = 64                 # locked (2026-12-02): 64 peaks at 5.4 GB, 128 is out of memory on 8 GB
     tta: bool = True                     # predict(): average softmax over the 8 rot90/flips (training/val curves: off)
-    amp: bool = False                    # bfloat16 autocast: ~half the memory, faster; F1 not proven equal -> ablate before using
+    class7_scale: float = 1.0            # a run's own submission.csv: prob_7 x this before the argmax; 1 = off
+    amp: bool = False                    # bfloat16 autocast: ~half the memory, faster (c1 vs c2: same val F1)
     epochs: int = 200                    # upper bound; "plateau" stops earlier, after its last lr drop
                                          # (run0, best LB 0.7801: 150, reached the cap)
     warmup_epochs: int = 3               # linear lr warmup
@@ -61,7 +65,7 @@ class Config:
     ema: float = 0.998                   # EMA of the weights, final decay per step (~500 steps = ~13 epochs), warmed
                                          # up as min(ema, (1+t)/(10+t)) at step t (ema_avg); 0 = off
     label_smoothing: float = 0.1         # labels are noisy (2v3, 5v6 conflicts in the duplicate buckets)
-    class_weighting: str = "sqrt"        # PLACEHOLDER: "sqrt" | "inverse" | "none"; metric is weighted F1, so ablate vs "none"
+    class_weighting: str = "sqrt"        # "sqrt" | "inverse" | "none" (CNN LB: none +0.021 over sqrt)
     val_frac: float = 0.2                # 70/20/10 split of the processed set: train / val / holdout
     holdout_frac: float = 0.1            # local test: scored once per run, never used for any choice
     split_seed: int = 0                  # fixed apart from seed, so every run sees the same split
@@ -79,7 +83,10 @@ def from_dict(cls, d):
 
 # fields added after runs were saved -> the value those older runs were trained with (NOT today's default):
 # a saved run must be rebuilt as it was trained (pool: "avg" until 2026-12-03, then the default became "avgmax")
-LEGACY = {"pool": "avg"}
+LEGACY = {"pool": "avg",
+          "pseudo": "", "class7_scale": 1.0,   # runs before pseudo-labels (2026-12-06) / the class-7 correction (12-07)
+          "pair_aux_weight": 0.0, "class0_aux_weight": 0.0, "class0_hard_neg_weight": 0.0,   # before the aux heads
+          "ungain": False, "gain_balance": False}   # runs before 12-02, or from the 12-06 code that removed them
 
 
 def from_saved(cls, d):
@@ -122,8 +129,8 @@ def conv_block(c_in, c_out):
 
 
 class GalaxyCNN(nn.Module):
-    """Plain conv stack -> global average pool -> linear head. Depth/width set by cfg.channels."""
-    # PLACEHOLDER: swap for a pretrained backbone (e.g. torchvision resnet18 / efficientnet_b0) if allowed
+    """Plain conv stack -> global average pool -> linear head. Depth/width set by cfg.channels.
+    (Pretrained backbones: finetune.py builds them in its place.)"""
 
     def __init__(self, cfg: Config):
         super().__init__()
@@ -215,7 +222,13 @@ def masked_pair_loss(logits, targets, loss_fn):
 
 
 def one_vs_rest_loss(logits, targets, positive_class, loss_fn):
-    """Binary auxiliary loss over every sample; target is 1 for positive_class and 0 otherwise."""
+    """Binary auxiliary loss over every sample; target is 1 for positive_class and 0 otherwise.
+    Negative targets (distillation images) are left out."""
+    mask = targets >= 0
+    if not mask.all():
+        if not mask.any():
+            return logits.new_zeros(())
+        logits, targets = logits[mask], targets[mask]
     return loss_fn(logits.float(), (targets == positive_class).long())
 
 
@@ -231,109 +244,57 @@ def masked_class_subset_loss(logits, targets, class_ids, loss_fn):
 
 
 def run_epoch(model, loader, loss_fn, device, optimizer=None, gpu_aug=None, amp=False, desc="", ema=None,
-              auxiliary_weight=0.0,
-              auxiliary_loss_fn: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None,
-              auxiliary_forward: Optional[Callable[[torch.Tensor], Tuple[
-                  torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor],
-                  Optional[torch.Tensor]]]] = None,
-              class0_auxiliary_weight=0.0,
-              class0_auxiliary_loss_fn: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None,
-              class0_hard_negative_weight=0.0,
-              class0_hard_negative_loss_fn: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None):
+              aux_terms=()):
     """One pass. Trains if optimizer is given (and updates the ema model after every step), else evaluates.
+    loss_fn(logits, y), or loss_fn(logits, y, soft) on distillation batches (finetune.make_losses).
+    aux_terms (training only): (weight, i, term) per auxiliary head: loss += weight x term(model.forward_with_aux(x)[i],
+    y); y = -1 marks an image the auxiliary heads skip.
     Returns (mean loss, weighted F1, per-class F1, accuracy); in training these are measured on augmented images
-    in train mode."""
+    in train mode (main loss only)."""
     train = optimizer is not None
-    if not np.isfinite(auxiliary_weight) or auxiliary_weight < 0:
-        raise ValueError("auxiliary_weight must be finite and non-negative")
-    if not np.isfinite(class0_auxiliary_weight) or class0_auxiliary_weight < 0:
-        raise ValueError("class0_auxiliary_weight must be finite and non-negative")
-    if not np.isfinite(class0_hard_negative_weight) or class0_hard_negative_weight < 0:
-        raise ValueError("class0_hard_negative_weight must be finite and non-negative")
-    if auxiliary_weight > 0 and auxiliary_loss_fn is None:
-        raise ValueError("auxiliary_loss_fn is required when auxiliary_weight is positive")
-    if class0_auxiliary_weight > 0 and class0_auxiliary_loss_fn is None:
-        raise ValueError("class0_auxiliary_loss_fn is required when class0_auxiliary_weight is positive")
-    if class0_hard_negative_weight > 0 and class0_hard_negative_loss_fn is None:
-        raise ValueError("class0_hard_negative_loss_fn is required when its weight is positive")
-    if train and (auxiliary_weight > 0 or class0_auxiliary_weight > 0
-                  or class0_hard_negative_weight > 0) and auxiliary_forward is None:
-        raise ValueError("auxiliary_forward is required when an auxiliary weight is positive")
+    use_aux = train and len(aux_terms) > 0
     model.train(train)
-    total, preds, targets, num_classes = 0.0, [], [], None
+    total, preds, targets = 0.0, [], []
     bar = tqdm(loader, desc=desc, leave=False, dynamic_ncols=True)
     with torch.set_grad_enabled(train):
         for x, y in bar:
+            soft = None
+            if isinstance(y, (list, tuple)):        # distillation batch: (label, teacher probs); NaN rows = labelled
+                y, soft = y
+                soft = soft.to(device, non_blocking=True)
             x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
             if gpu_aug is not None: x = gpu_aug(x, train, y)
             y_a, y_b, lam = y, y, 1.0
             if train and gpu_aug is not None: x, y_a, y_b, lam = gpu_aug.mix(x, y)
+            if soft is not None:                    # aux heads: labelled images only (-1 = left out)
+                assert lam == 1.0, "distillation does not support mixup"
+                y_a = y_b = y.masked_fill(~soft[:, 0].isnan(), -1)
+
+            def mixed(term):                        # mixup: the loss of both labels, weighted by lam
+                return lam * term(y_a) + (1 - lam) * term(y_b)
+
             with autocast(device, amp):
-                if train and (auxiliary_weight > 0 or class0_auxiliary_weight > 0
-                              or class0_hard_negative_weight > 0):
-                    if auxiliary_forward is None:
-                        raise ValueError("auxiliary_forward is required when an auxiliary weight is positive")
-                    logits, auxiliary_logits, class0_auxiliary_logits, class0_hard_negative_logits = \
-                        auxiliary_forward(x)
-                    if auxiliary_weight > 0 and auxiliary_logits is None:
-                        raise ValueError("6-vs-7 auxiliary logits are required when auxiliary_weight is positive")
-                    if class0_auxiliary_weight > 0 and class0_auxiliary_logits is None:
-                        raise ValueError(
-                            "class-0 auxiliary logits are required when class0_auxiliary_weight is positive")
-                    if class0_hard_negative_weight > 0 and class0_hard_negative_logits is None:
-                        raise ValueError("class-0 hard-negative logits are required when its weight is positive")
+                outputs = model.forward_with_aux(x) if use_aux else (model(x),)
+                logits = outputs[0]
+                if soft is not None:
+                    main_loss = loss_fn(logits.float(), y, soft)
                 else:
-                    logits = model(x)
-                    auxiliary_logits, class0_auxiliary_logits, class0_hard_negative_logits = None, None, None
-                num_classes = logits.shape[1]
-                main_loss = lam * loss_fn(logits.float(), y_a) + (1 - lam) * loss_fn(logits.float(), y_b)
-                loss = main_loss
-                aux_loss_value = 0.0
-                if auxiliary_weight > 0:
-                    if auxiliary_loss_fn is None:
-                        raise ValueError("auxiliary_loss_fn is required when auxiliary logits are returned")
-                    auxiliary_loss = (
-                        lam * masked_pair_loss(auxiliary_logits, y_a, auxiliary_loss_fn)
-                        + (1 - lam) * masked_pair_loss(auxiliary_logits, y_b, auxiliary_loss_fn)
-                    )
-                    loss = loss + auxiliary_weight * auxiliary_loss
-                    aux_loss_value = auxiliary_loss.item()
-                if class0_auxiliary_weight > 0:
-                    if class0_auxiliary_loss_fn is None:
-                        raise ValueError("class0_auxiliary_loss_fn is required when class-0 auxiliary logits are returned")
-                    class0_auxiliary_loss = (
-                        lam * one_vs_rest_loss(class0_auxiliary_logits, y_a, 0, class0_auxiliary_loss_fn)
-                        + (1 - lam) * one_vs_rest_loss(class0_auxiliary_logits, y_b, 0, class0_auxiliary_loss_fn)
-                    )
-                    loss = loss + class0_auxiliary_weight * class0_auxiliary_loss
-                    aux_loss_value += class0_auxiliary_loss.item()
-                if class0_hard_negative_weight > 0:
-                    if class0_hard_negative_loss_fn is None:
-                        raise ValueError(
-                            "class0_hard_negative_loss_fn is required when its weight is positive")
-                    hard_negative_loss = (
-                        lam * masked_class_subset_loss(
-                            class0_hard_negative_logits, y_a, CLASS0_HARD_NEGATIVE_CLASSES,
-                            class0_hard_negative_loss_fn)
-                        + (1 - lam) * masked_class_subset_loss(
-                            class0_hard_negative_logits, y_b, CLASS0_HARD_NEGATIVE_CLASSES,
-                            class0_hard_negative_loss_fn)
-                    )
-                    loss = loss + class0_hard_negative_weight * hard_negative_loss
-                    aux_loss_value += hard_negative_loss.item()
+                    main_loss = mixed(lambda t: loss_fn(logits.float(), t))
+                loss, aux_loss = main_loss, 0.0
+                for weight, i, term in (aux_terms if use_aux else ()):
+                    head_loss = mixed(lambda t: term(outputs[i], t))
+                    loss = loss + weight * head_loss
+                    aux_loss += head_loss.item()
             if train:
                 optimizer.zero_grad(set_to_none=True); loss.backward(); optimizer.step()
                 if ema is not None: ema.update_parameters(model)
             total += main_loss.item() * len(y)
-            postfix = {"loss": f"{main_loss.item():.3f}"}
-            if auxiliary_logits is not None:
-                postfix["aux_loss"] = f"{aux_loss_value:.3f}"
-            bar.set_postfix(postfix)
+            bar.set_postfix({"loss": f"{main_loss.item():.3f}"} | ({"aux_loss": f"{aux_loss:.3f}"} if use_aux else {}))
             preds.append(logits.argmax(1).cpu()); targets.append(y.cpu())
-    if num_classes is None:
+    if not preds:
         raise ValueError("run_epoch requires a non-empty loader")
     preds, targets = torch.cat(preds).numpy(), torch.cat(targets).numpy()
-    weighted, per_class, _ = f1_scores(targets, preds, num_classes)
+    weighted, per_class, _ = f1_scores(targets, preds, logits.shape[1])
     accuracy = float((preds == targets).mean())
     return total / len(targets), weighted, per_class, accuracy
 
@@ -379,11 +340,12 @@ def fit(model, train_loader, val_loader, cfg: Config, gpu_aug=None, ckpt="model.
     lr_plan: the lr of every epoch (a finished run's history.csv "lr"), replayed as is for len(lr_plan) epochs
     instead of the scheduler (predict_test.py: the same run retrained on all the data); val_loader may be None.
     on_epoch(history DataFrame) is called after every epoch (e.g. save csv / plots while training)."""
+    assert not cfg.distill, "distillation needs finetune.py (its loss handles the soft targets)"
     model.to(cfg.device)
     w = class_weights(train_loader.dataset.labels, cfg.num_classes, cfg.class_weighting).to(cfg.device)
-    loss_fn = nn.CrossEntropyLoss(weight=w, label_smoothing=cfg.label_smoothing)  # PLACEHOLDER: focal / CE + soft-F1
+    loss_fn = nn.CrossEntropyLoss(weight=w, label_smoothing=cfg.label_smoothing)
     opt = make_optimizer(model, cfg)
-    sched, plateau = make_scheduler(opt, cfg), cfg.scheduler == "plateau"   # PLACEHOLDER: OneCycle
+    sched, plateau = make_scheduler(opt, cfg), cfg.scheduler == "plateau"
     ema = AveragedModel(model, multi_avg_fn=ema_avg(cfg.ema), use_buffers=True) if cfg.ema > 0 else None
     scored = model if ema is None else ema.module   # the weights that will be kept
     assert val_loader is not None or lr_plan is not None or not plateau, "plateau needs val (or an lr_plan to replay)"
@@ -425,14 +387,32 @@ class GalaxyDataset(Dataset):
     """Holds uint8 images in memory; returns (uint8 image, label). Normalization/augs run on GPU in batches.
     ids / gained (sabotage flags, train only) are metadata, not returned."""
 
-    def __init__(self, images, labels=None, ids=None, gained=None):
-        self.images, self.labels, self.ids, self.gained = images, labels, ids, gained
+    def __init__(self, images, labels=None, ids=None, gained=None, soft=None):
+        self.images, self.labels, self.ids, self.gained, self.soft = images, labels, ids, gained, soft
 
     def __len__(self):
         return len(self.images)
 
     def __getitem__(self, i):
-        return self.images[i], (-1 if self.labels is None else int(self.labels[i]))
+        label = -1 if self.labels is None else int(self.labels[i])
+        return self.images[i], (label if self.soft is None else (label, self.soft[i]))
+
+
+class DistillSampler(torch.utils.data.Sampler):
+    """Each epoch: every labelled image (soft row NaN) + a fresh random draw of ratio x as many distillation images,
+    shuffled together (torch's global generator: resumable like the default shuffle)."""
+
+    def __init__(self, soft, ratio):
+        lab = torch.isnan(soft[:, 0])
+        self.lab, self.unl = lab.nonzero().flatten(), (~lab).nonzero().flatten()
+        self.k = min(len(self.unl), int(round(ratio * len(self.lab))))
+
+    def __len__(self):
+        return len(self.lab) + self.k
+
+    def __iter__(self):
+        idx = torch.cat([self.lab, self.unl[torch.randperm(len(self.unl))[:self.k]]])
+        return iter(idx[torch.randperm(len(idx))].tolist())
 
 
 # DataLoader helpers
@@ -483,8 +463,49 @@ def add_pseudo(df, images, cfg: Config, labelled):
     return pd.concat([df, pseudo], ignore_index=True), torch.cat([images, pseudo_images])
 
 
-def to_loader(images, labels, cfg: Config, shuffle, ids=None, gained=None, drop_last=False):
-    return DataLoader(GalaxyDataset(images, labels, ids, gained), batch_size=cfg.batch_size, shuffle=shuffle,
+def add_distill(df, images, cfg: Config, pool=None):
+    """Append the teacher's images (cfg.distill: id, prob_0..) to a training split -> (df, images, soft):
+    soft (N, num_classes) float, NaN on the rows already there (labelled), the teacher's probs (renormalized) on the
+    new ones; their df label = the teacher's argmax (gain balance and the train F1 display only). None if off.
+    Ids are test images, or, with pool = (labelled df, its images), labelled images outside this split (the val
+    images of a transductive check: they join with the teacher's probs only, never their label)."""
+    if not cfg.distill:
+        return df, images, None
+    t = pd.read_csv(os.path.join(ROOT, cfg.distill))  # a relative path (runs/teachers/T1.csv) = from the repo root
+    cols = [f"prob_{c}" for c in range(cfg.num_classes)]
+    if not {"id", *cols}.issubset(t.columns):
+        raise ValueError(f"{cfg.distill} must contain id and {cols[0]}..{cols[-1]} columns")
+    t["id"] = t["id"].astype(str)
+    if t["id"].duplicated().any() or set(t["id"]) & set(df["id"].astype(str)):
+        raise ValueError(f"{cfg.distill}: duplicate ids, or ids already in the training split")
+    p = torch.tensor(t[cols].to_numpy(), dtype=torch.float32).clamp_min(0)
+    p = p / p.sum(1, keepdim=True)
+    new = pd.DataFrame({"id": t["id"], "label": p.argmax(1).numpy()})
+    if "gained" in df:
+        new["gained"] = False
+    new_images = torch.empty((len(new), *images.shape[1:]), dtype=images.dtype)
+    in_pool = np.zeros(len(new), bool)
+    if pool is not None:
+        pos = pd.Series(range(len(pool[0])), index=pool[0]["id"].astype(str))
+        in_pool = new["id"].isin(pos.index).to_numpy().copy()
+        if in_pool.any():
+            rows = torch.tensor(pos[new["id"][in_pool]].to_numpy())
+            new_images[torch.from_numpy(in_pool)] = pool[1][rows]
+            if "gained" in pool[0]:
+                new.loc[in_pool, "gained"] = pool[0]["gained"].to_numpy()[rows.numpy()]
+    if (~in_pool).any():
+        new_images[torch.from_numpy(~in_pool)] = load_images(new["id"][~in_pool], cfg.test_dir)
+    soft = torch.cat([torch.full((len(df), cfg.num_classes), float("nan")), p])
+    print(f"distillation: {len(new)} images ({(~in_pool).sum()} test, {in_pool.sum()} labelled ones as unlabelled; "
+          f"{cfg.distill}) join the {len(df)} training images, {cfg.distill_ratio} x {len(df)} drawn per epoch, "
+          f"weight {cfg.distill_weight}")
+    return pd.concat([df, new], ignore_index=True), torch.cat([images, new_images]), soft
+
+
+def to_loader(images, labels, cfg: Config, shuffle, ids=None, gained=None, drop_last=False, soft=None):
+    sampler = None if soft is None else DistillSampler(soft, cfg.distill_ratio)   # replaces the shuffle
+    return DataLoader(GalaxyDataset(images, labels, ids, gained, soft), batch_size=cfg.batch_size,
+                      shuffle=shuffle and sampler is None, sampler=sampler,
                       num_workers=cfg.num_workers, pin_memory=True, drop_last=drop_last)
 
 
@@ -495,12 +516,13 @@ def make_loaders(cfg: Config):
     pos = pd.Series(range(len(df)), index=df["id"])
     pick = lambda d: images[torch.tensor(pos[d["id"]].values)]
     tr, tr_images = add_pseudo(tr, pick(tr), cfg, df)
+    tr, tr_images, soft = add_distill(tr, tr_images, cfg, pool=(df, images))
 
-    def take(data, data_images, shuffle):
+    def take(data, data_images, shuffle, soft=None):
         return to_loader(data_images, data["label"].to_numpy(), cfg, shuffle,
-                         ids=data["id"].tolist(), gained=data["gained"].to_numpy())
+                         ids=data["id"].tolist(), gained=data["gained"].to_numpy(), soft=soft)
 
-    return take(tr, tr_images, True), take(va, pick(va), False), take(ho, pick(ho), False)
+    return take(tr, tr_images, True, soft), take(va, pick(va), False), take(ho, pick(ho), False)
 
 
 def make_test_loader(cfg: Config):
@@ -516,44 +538,39 @@ def dihedral(x):
         yield r; yield r.flip(3)
 
 
-@overload
-def predict(model, loader, gpu_aug, device, amp: bool = False, tta: bool = False,
-            *, return_class0_aux: Literal[False] = False) -> np.ndarray: ...
-
-
-@overload
-def predict(model, loader, gpu_aug, device, amp: bool = False, tta: bool = False,
-            *, return_class0_aux: Literal[True]) -> tuple[np.ndarray, np.ndarray]: ...
-
-
 @torch.no_grad()
 def predict(model, loader, gpu_aug, device, amp=False, tta=False, *, return_class0_aux=False):
     """Softmax probabilities (N, C) for a loader, in loader order (eval mode, no random augmentation).
     tta: average the softmax over the 8 rot90/flips (8x slower, exact symmetries: no interpolation).
-    return_class0_aux: also return the class-0 probability from the binary auxiliary head."""
+    return_class0_aux: -> (probs, (N,) class-0 probability of the binary auxiliary head)."""
     assert not isinstance(loader.sampler, RandomSampler), "predict needs an unshuffled loader (rows = labels order)"
-    model.eval().to(device)
-    out, class0_aux_out = [], []
     if return_class0_aux and getattr(model, "class0_head", None) is None:
         raise ValueError("class-0 auxiliary predictions requested, but this model has no class-0 auxiliary head")
+    model.eval().to(device)
+    out, class0_out = [], []
     with autocast(device, amp):
         for x, _ in tqdm(loader, desc="predict" + (" (TTA x8)" if tta else ""), leave=False):
             x = gpu_aug(x.to(device), False)
-            views = dihedral(x) if tta else [x]
-            if return_class0_aux:
-                main_probs, class0_aux_probs = [], []
-                for view in views:
+            main, class0 = [], []
+            for view in (dihedral(x) if tta else [x]):
+                if return_class0_aux:
                     logits, _, class0_logits, _ = model.forward_with_aux(view)
-                    main_probs.append(logits.float().softmax(1))
-                    class0_aux_probs.append(class0_logits.float().softmax(1)[:, 1])
-                out.append(torch.stack(main_probs).mean(0).cpu())
-                class0_aux_out.append(torch.stack(class0_aux_probs).mean(0).cpu())
-            else:
-                out.append(torch.stack([model(v).float().softmax(1) for v in views]).mean(0).cpu())
-    probabilities = torch.cat(out).numpy()
-    if return_class0_aux:
-        return probabilities, torch.cat(class0_aux_out).numpy()
-    return probabilities
+                    class0.append(class0_logits.float().softmax(1)[:, 1])
+                else:
+                    logits = model(view)
+                main.append(logits.float().softmax(1))
+            out.append(torch.stack(main).mean(0).cpu())
+            if return_class0_aux: class0_out.append(torch.stack(class0).mean(0).cpu())
+    probs = torch.cat(out).numpy()
+    return (probs, torch.cat(class0_out).numpy()) if return_class0_aux else probs
+
+
+def predict_columns(model, loader, gpu_aug, device, amp=False, tta=False):
+    """predict(), + the class-0 head's probability for a model that has one -> (probs, extra prob_table columns)."""
+    if getattr(model, "class0_head", None) is None:
+        return predict(model, loader, gpu_aug, device, amp, tta), {}
+    probs, class0_prob = predict(model, loader, gpu_aug, device, amp, tta, return_class0_aux=True)
+    return probs, {"class0_aux_prob": class0_prob}
 
 
 def apply_class0_fusion(probabilities, class0_aux_prob, weight, bias=0.0):
