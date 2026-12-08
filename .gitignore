@@ -267,6 +267,11 @@ runs/**
 !runs/20261208-student-eupe-T1u/full/submission_probs.csv
 !runs/20261208-student-cnx-T1u/full/submission.csv
 !runs/unperm/*/full/submission_probs.csv
+
+# inference.ipynb: the downloaded weights (a release of this repository) and its output
+final_models.zip
+/submission.csv
+
 # model weights anywhere
 *.pt
 # python scripts/augmentation.py preview

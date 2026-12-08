@@ -78,7 +78,7 @@ Legend:  [x] done   [ ] to do   [~] partly   [-] not doing
        -> make_ens.py -> C (new students + the step-1 ones for the rest) after each
     Code: uncommitted (scripts/unpermute_test.py, predict_saved.py, make_ens.py, GALAXY_TEST_DIR in classifier_model.py)
 [~] Final selection on Kaggle (before midnight): two files chosen by evidence, not by the public LB alone
-    Ticked: C_D2VE-none (0.8760, the final ensemble)
+    Final: C_students3-T1u-prior (0.8742, the 3 T1u students, equal weights + prior): to tick on Kaggle
 [x] Port the pipeline to the final notebook, colour restore included (Neural_Net_Worth_Challenge.ipynb: load mode =
     every file rebuilt from the tracked run folders, MD5-checked; retrain mode; clean_dataset.ipynb section 13)
 [ ] Private test set: in every case first restore the channel order (unpermute_test.py on the new images). The

@@ -20,8 +20,8 @@ Words used below
 ======================================================================
 1. STATUS (12-08 evening, deadline midnight)
 ======================================================================
-- Final file (team choice): unperm/C_D2VE-none.csv, LB 0.8760 = the T1u students D (x2) | V | E, argmax. D alone
-  scores 0.0013 more: LB noise, and the best of three single scores; an ensemble should hold better on private.
+- Final file (team choice): unperm/C_students3-T1u-prior.csv, LB 0.8742 = the T1u students D | V | E, equal
+  weights, + prior. Weights fixed in advance: D alone (0.8773) and D x2 (0.8760) would be chosen on the public LB.
 - Best LB 0.8773: ONE student, st-D re-distilled from T1u on the restored test (student-cnx-T1u, its own
   submission.csv, no prior match). File A = the 3 old students (D | V | E) on the restored test + prior: 0.8759
   (runs/unperm/A_students3-unperm-prior.csv). Before the fix: 0.8648, the same models on the test as given.
@@ -43,8 +43,8 @@ Words used below
   COLOUR FIX (12-08 evening)
   student-cnx-T1u (single)                st-D re-distilled from T1u on the restored test, argmax -        0.8773  BEST
   unperm/A_students3-unperm-prior         the 3 students on the restored test, prior              -        0.8759
-  unperm/C_D2VE-none                      T1u students D (x2) | V | E, argmax                     -        0.8760  FINAL
-  unperm/C_students3-T1u-prior            the 3 T1u students, prior                               -        0.8742
+  unperm/C_D2VE-none                      T1u students D (x2) | V | E, argmax                     -        0.8760
+  unperm/C_students3-T1u-prior            the 3 T1u students, prior                               -        0.8742  FINAL
   unperm/C_students3-T1u-none             the 3 T1u students, argmax                              -        0.8738
   unperm/B_teacher-unperm-prior           the teacher members (aux | S3 | ViT-B) restored, prior  -        0.8729
   student-eupe-T1u (single)               st-E re-distilled from T1u (colleague's PC), argmax     -        0.8685

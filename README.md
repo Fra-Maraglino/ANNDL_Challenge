@@ -36,7 +36,7 @@ The images match the public Galaxy10 DECaLS dataset. Its public labels, and mode
 | the same + **all-class prior match** | 0.8648 |
 | the test colour channels restored (35% shuffled), the same students | 0.8759 |
 | students re-distilled on the restored test: one alone | 0.8773 |
-| the same students ensembled (D counted twice, V, E): **final** | **0.8760** |
+| the same students averaged (equal weights) + prior match: **final** | **0.8742** |
 
 What mattered (the evidence: `docs/experiments.txt`):
 - **Pretrained backbones** beat the CNN from scratch by about 0.06. Larger backbones (ConvNeXt-L, ViT-L) did not
@@ -67,7 +67,7 @@ What mattered (the evidence: `docs/experiments.txt`):
 5. **Submission**: the students' family average + the all-class prior match (`scripts/make_ens.py`).
 6. **Colour restore**: the test images with their channel order restored (`scripts/unpermute_test.py`); the
    teacher members predict them (`scripts/predict_saved.py`) -> teacher T1u; students re-distilled on them
-   (`GALAXY_TEST_DIR`); final file = their average, D counted twice, argmax.
+   (`GALAXY_TEST_DIR`); final file = their average + the all-class prior match.
 
 Why the students win: on the images it distils, one student matches the whole 3-family teacher (val 0.872 vs
 0.868; leaderboard 0.8604 for a single distilled ConvNeXt vs 0.8602 for the ensemble). On images it has never
@@ -101,11 +101,11 @@ python scripts/unpermute_test.py --restore-only
 M="20261207-034926_class0_fold4 20261206-212615_pl-s3-r2-t6 20261204-040758_dinov3_b_lld3e-4"
 python scripts/predict_saved.py $(for r in $M; do echo runs/$r; done)
 python scripts/make_ens.py runs/teachers/T1u.csv $(for r in $M; do echo runs/unperm/$r; done) --rule c7 --teacher
-# 6. students re-distilled on the restored images; the final file (D counted twice)
+# 6. students re-distilled on the restored images; the final file (their average + prior match)
 for s in cnx vit eupe; do GALAXY_TEST_DIR=$PWD/dataset_processed/test_unperm \
   python scripts/finetune.py --predict runs/20261208-student-$s-T1u; done
 S=runs/20261208-student
-python scripts/make_ens.py submission.csv $S-cnx-T1u $S-cnx-T1u $S-vit-T1u $S-eupe-T1u --rule none
+python scripts/make_ens.py submission.csv $S-cnx-T1u $S-vit-T1u $S-eupe-T1u
 ```
 
 To turn any finished run into a student: copy its `config.json`, `run.json` and `history.csv` to a new folder,
@@ -120,6 +120,7 @@ normal retrain.
 | `clean_dataset.ipynb` | the data cleaning (sections above) -> `dataset_processed/labels.csv`; the test colour order -> `test_perm.csv` |
 | `pseudo_review.ipynb` | review of the pseudo-labels on test |
 | `Neural_Net_Worth_Challenge.ipynb` | the models: every submission rebuilt from the tracked run folders, or retrained |
+| `inference.ipynb` | the final model from its weights (release `final-models`: `final_models.zip`, weights + logs) on the test set |
 | `scripts/classifier_model.py` | config, CNN, training loop, data loading (pseudo-labels, distillation), prediction |
 | `scripts/augmentation.py` | GPU augmentation (rot90/flips, rotation, crop, sky shift, blur, jitter, MixUp) + normalization |
 | `scripts/finetune.py` | fine-tuning of any timm backbone: auxiliary heads, layer decay, resumable training, distillation loss |
