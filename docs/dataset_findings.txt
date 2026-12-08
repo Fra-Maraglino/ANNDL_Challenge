@@ -1,6 +1,6 @@
 AN2DL 2026-27 - DATASET PREPARATION + FINDINGS
 ==============================================
-Dataset guide (model: an2dl_todo.txt, runs: experiments.txt). Train = 4328 images, test = 14736.
+Dataset guide (model: todo.txt, runs: experiments.txt). Train = 4328 images, test = 14736.
 All cleaning lives in clean_dataset.ipynb: reads dataset_original/ (read-only), writes dataset_processed/labels.csv
 (id, label of the kept images); scripts/copy_clean.py copies those images to dataset_processed/train/.
 Result: 2986 kept, 0:181 1:312 2:445 3:342 4:56 5:345 6:307 7:442 8:240 9:316.
@@ -65,7 +65,7 @@ Legend:  [x] done   [ ] to do   [~] partly done   [-] decided NOT to do
     gradient boosting learns the 6 orders from the train images (shuffling an image = shuffling the columns), 5-fold
     CV 98.7% -> dataset_processed/test_perm.csv (164 images with confidence < 0.7) + dataset_processed/test_unperm/
     (restored; impossible colours 26.5% -> 0.3%). dataset_original/ untouched.
-[~] Predictions on the restored test (saved models, then re-distilled students): an2dl_todo.txt §8; LB pending
+[~] Predictions on the restored test (saved models, then re-distilled students): todo.txt §8; LB pending
 [-] Channel-shuffle augmentation instead: the models would lose the colour cue (§9) and every model would need
     retraining; restoring keeps the cue. One ablation run (augment vs restore, on shuffled val) for the report
 

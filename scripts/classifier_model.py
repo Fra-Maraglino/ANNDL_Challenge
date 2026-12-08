@@ -32,7 +32,8 @@ CLASS0_HARD_NEGATIVE_CLASSES = (0, 2, 4, 5, 7)
 @dataclass
 class Config:
     data_dir: str = os.path.join(ROOT, "dataset_processed")    # cleaned train set: labels.csv + train/
-    test_dir: str = os.path.join(ROOT, "dataset_original", "test")  # read-only
+    test_dir: str = os.environ.get("GALAXY_TEST_DIR", os.path.join(ROOT, "dataset_original", "test"))  # read-only;
+                                         # GALAXY_TEST_DIR: e.g. dataset_processed/test_unperm (channel order restored)
     pseudo: str = ""                     # optional CSV of pseudo-labelled test images; appended to train only
     distill: str = ""                    # optional CSV id,prob_0..prob_9 (a teacher's probs on test images): those images
                                          # join train with SOFT targets (soft cross-entropy; aux heads skip them)

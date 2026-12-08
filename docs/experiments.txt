@@ -1,0 +1,295 @@
+AN2DL 2026-27 - EXPERIMENT LOG
+==============================
+Runs, leaderboard scores and what we learned. Dataset: dataset_findings.txt. Checklist: todo.txt. Settings one by one:
+hyperparameters.md. Rewritten 2026-12-08 evening for the team (full detail: docs/backup_2026-12-07.tar.gz,
+docs/backup_2026-12-08.tar.gz).
+
+Words used below
+  LB          public Kaggle leaderboard, weighted F1. Seed noise ~0.001 (same recipe, another seed).
+  val         our validation split: 595 images (stratified 70/20/10, split_seed 0). A val difference has a 95%
+              interval of ~+-0.02: val can veto a run, not rank runs. The LB decides, one question per submission.
+  70% / full  a run's own model (trained on 70%) / its recipe retrained on all 2,986 images (finetune.py --predict)
+  families    D = DINOv3 ConvNeXt-B, E = EUPE ConvNeXt-B, V = DINOv3 ViT-B
+  c7          class-7 correction: prob_7 x s before the argmax, s chosen so class 7 = its train share (14.8%)
+  prior       all-class prior match: one multiplier per class so every class's test share = its train share
+  teacher     T1 = family average (D: 3 folds | E: S3 | V: vit3e-4), c7-corrected (runs/teachers/T1.csv)
+  student     a family's recipe retrained on all labelled images + the test images with the teacher's soft probs
+
+
+======================================================================
+1. STATUS (12-08 evening, deadline midnight)
+======================================================================
+- Best LB 0.8648: 3 distilled students (D | V | E) + prior match
+  (runs/20261207-191442_ens-3fam-aux/ens-students3-prior.csv).
+- Found 12-08 evening: 35% of the test images have shuffled colour channels (dataset_findings.txt §2d). On shuffled
+  val images a model loses 0.051 -> ~0.018 expected on the LB. The fix is running (todo.txt §8):
+    A  the saved students on the restored test + prior            runs/unperm/A_students3-unperm-prior.csv   LB pending
+    B  the saved teacher members on the restored test + prior     runs/unperm/B_teacher-unperm-prior.csv
+    C  students re-distilled from T1u on the restored images      runs/unperm/C_*.csv
+- Still to do: the holdout read once; select the two final files on Kaggle.
+
+
+======================================================================
+2. LEADERBOARD
+======================================================================
+  file / run                              what                                                   val      LB
+  COLOUR FIX (12-08 evening)
+  unperm/A_students3-unperm-prior         the 3 students on the restored test, prior              -        pending
+  DISTILLED STUDENTS (full retrains, teacher T1 on test)
+  ens-3fam-aux/ens-students3-prior        st-D | st-V | st-E + prior                              -        0.8648  BEST
+  ens-3fam-aux/ens-students-cnxBL-prior   (st-D + st-ConvNeXt-L) | st-V | st-E + prior            -        0.8640
+  ens-3fam-aux/ens-students3              st-D | st-V | st-E, c7                                  -        0.8617
+  ens-3fam-aux/ens-teacher+students       each family: teacher member + its student, c7           -        0.8605
+  student-cnx-T1 (single)                 st-D alone, c7                                          -        0.8604
+  ENSEMBLES (equal probability average of full retrains, one per family)
+  ens-3fam-aux/submission_c7x0.6          aux run | S3 | vit3e-4, c7 x0.6                         -        0.8602
+  ens-3fam-aux/submission_c7x0.7          same, c7 x0.7                                           -        0.8597
+  ens-3fam-aux/ens-D2                     (aux + aux-mainpair) | S3 | vit3e-4, c7                 -        0.8591
+  ens-3fam-aux/submission_c7x0.5          aux run | S3 | vit3e-4, c7 x0.5                         -        0.8583
+  ens-3fam-aux/ens-D3folds                (fold0 + fold1 + fold4) | S3 | vit3e-4, c7 (= T1)       -        0.8579
+  ens-3fam-aux/ens-2perfam                2 members per family, c7                                -        0.8564
+  ens-3fam/submission_c7x0.5              pl-d | S3 | vit3e-4, c7 x0.5                            -        0.8533
+  ens-3fam/submission                     same, plain argmax                                      0.8743   0.8519
+  SINGLE FINE-TUNES, TEAM
+  aux run (class0_fold4) full             D, lr 1e-5, batch 16, aux heads 6v7 / class 0 (recipe   0.8555*  0.8530
+                                          in its config.json); *val = its own CV fold
+  team 12-06                              D, lr 1e-5, batch 16                                    ?        0.8510
+  team convnext_l_dinov3                  DINOv3 ConvNeXt-L                                       ?        0.8507
+  cv5_eupe_pl0                            E, 5-fold CV + pseudo-labels (see §3 COLLEAGUE CV)      0.904**  0.8491
+  vit_l                                   DINOv3 ViT-L, layer decay 0.85                          ?        0.8422
+  SINGLE FINE-TUNES, OURS
+  pl-d full                               D, lr 1e-5, no layer decay, batch 16 + pseudo P1        0.8551   0.8496
+  pl-d-nohard full                        pl-d without the 48 hardest images                      -        0.8487
+  wu3 70% + c7                            cnx_wu3 + class-7 correction x0.5                       -        0.8486
+  cnx_wu3 70%                             cnx_eupe + warmup 3                                     0.8647   0.8460
+  cnx_pl5 70%                             cnx_eupe + plateau patience 5                           0.8678   0.8456
+  cnx_eupe 70%                            E, lr 3e-4, layer decay 0.9, batch 64                   0.8680   0.8453
+  S3 full                                 E + pseudo P3 (5,192 test images)                       0.8621   0.8448
+  cos100 best/ (epoch 24)                 E, cosine 100 epochs, lr 4e-4                           0.8662   0.8433
+  s1f full                                E + pseudo P1 (2,091)                                   0.8601   0.8428
+  vit_lld3e-4 full (= vit3e-4)            V, lr 3e-4, layer decay 0.75, drop path 0.2             0.8546   0.8412
+  c2_crop 70% (last epoch)                new_base + crop 0.5                                     0.8554   0.8396
+  new_base best/ (epoch 24)               the 12-06 defaults (no rotation / zoom, amp)            0.8512   0.8389
+  vit_lld full                            V, lr 1e-4, layer decay 0.75                            0.8597   0.8381
+  cos100 70% (last epoch)                 same run as cos100 best/                                0.8507   0.8360
+  dinov3_b full                           V, lr 5e-5, old labels (first fine-tune)                0.8162   0.8351
+  vit_lld3e-4 70%                         the 70% model of vit3e-4                                0.8546   0.8351
+  cnx_ld85 70%                            cnx_eupe + layer decay 0.85                             0.8697   0.8343
+  cnx_lr1e-4 70%                          cnx_eupe + lr 1e-4                                      0.8619   0.8325
+  vit_dedup full                          dinov3_b's recipe on the 2,986 clean images             0.8345   0.8323
+  vit_lld85 70%                           V, lr 1e-4, layer decay 0.85                            0.8485   0.828
+  vit_cwnone 70%                          dinov3_b's recipe, no class weights                     0.8428   0.8220
+  CNN FROM SCRATCH (GalaxyCNN, 9.4M parameters, full retrains)
+  run0                                    lr 2e-3, sqrt class weights, sabotaged copies kept      0.7956   0.7801
+  run0_dedup_s1                           run0_dedup with another seed (the seed test)            -        0.7789
+  cwnone                                  lr 4e-3, no class weights                               0.7908   0.7784
+  run0_dedup                              run0 without the 541 sabotaged copies                   -        0.7778
+  lr4e-2                                  lr 4e-2                                                 0.7765   0.7752
+  nogb                                    lr 4e-3, gain balance off                               0.8109   0.7575
+  lr4e-3                                  lr 4e-3, sqrt class weights                             0.7831   0.7571
+  labelfix / run0_fixed                   sabotaged copies kept with corrected labels             0.7984   0.7551
+  e991                                    first defaults (twins leaked into val)                  0.7507   0.6858
+  ** his CV number (how it was computed is unknown); the newer CV run's OOF is 0.873 (§3)
+
+
+======================================================================
+3. WHAT WE LEARNED (newest first; the conclusion first, then the evidence)
+======================================================================
+TEST COLOUR TRAP (12-08 evening) -> restore the channel order of the test images before predicting
+- 35% of test: RGB channels in one of the 5 wrong orders (~7% each); train: natural. Details and the detector:
+  dataset_findings.txt §2d. On val, new-baseline 70% loses 0.051 under shuffled channels (0.839 -> 0.759-0.827).
+- The constant val-LB gap of every model (~0.02: cnx_eupe 0.868 / 0.845, ens-3fam 0.874 / 0.852) is about the size
+  of this trap (~0.018 expected), and the class-7 excess on test may come from it -> recheck after the fix.
+- Not channel-shuffle augmentation: colour is a class cue, and every model would need retraining.
+
+COLLEAGUE'S 5-FOLD EUPE RUN (cv5_eupe_pl, runs/20261207-180544_cv5_eupe_pl_f0) -> not a new family; useful as evidence
+- Fold-to-fold spread of the same recipe on ~595 val images each: 0.861-0.890 -> confirms our noise estimate (+-0.02).
+- OOF 0.873 on all 2,986 (best epoch picked on each fold's own val: optimistic). On OUR 595 val images 0.857, vs
+  0.862-0.868 for our single EUPE models: our val split is a harder subset, the recipe is not better.
+- Pseudo-labels: 7,917 test images, 99.99% equal to our teacher's argmax, class shares far from train (2 21.8%,
+  7 7.4%, 0 2.3%, 4 2.2%); train F1 0.98-0.99.
+- Test: 5.0% of labels differ from S3 (same family).
+- Its folds trained on all 298 of our holdout images -> never evaluate its models on our holdout.
+
+4TH FAMILY ATTEMPTS -> none added
+- SigLIP2 ViT-B/16-256 (siglip2-b, vit3e-4's recipe): broken start (epochs 1-5 at chance). Likely cause: its
+  attention pooling (7.1M pretrained parameters) sits in timm's head group -> full lr 3e-4 from step 1. Best val
+  0.824; diverse (val labels differ 10-14% from the 3 families) but as a 4th family val +0.001 (CI -0.009..+0.011).
+  Rerun with warmup 3 + lr 1e-4 (siglip2-b-wu3) started well (val 0.829 at epoch 18); stopped there for the colour fix.
+- ConvNeXt-V2-B (cnxv2, aux recipe): val 0.840, diverse (10-13%), as a 4th family val -0.004 -> no.
+- ViT-B on the team recipe (vit-team, lr 1e-5, batch 16): learns 2x slower, plateau 0.843 vs 0.848 -> stopped.
+- ConvNeXt-L student (student-cnxL-T1): its departures from the teacher correlate 0.54 with st-D's -> the same view;
+  LB (cnxBL) 0.8640 vs 0.8648 = noise. A bigger student of the same family adds nothing.
+
+ALL-CLASS PRIOR MATCH (12-08) -> default for every submitted file (make_ens.py --rule prior)
+- One multiplier per class (fixed point: w *= (train share / test share)^0.3) so every class's test share = its train
+  share. ens-students3 0.8617 -> 0.8648 (+0.0031, 3x seed noise); 459 labels (3.1%) moved, in chains (2->6, 3->0,
+  0->7, 7->6, 4->0). The target is the train shares, never tuned on the LB. Supersedes c7 (its class-7 special case).
+
+DISTILLATION (night 12-08) -> students beat their teacher on the images they are distilled on
+- Student = a family's recipe retrained from the pretrained weights on all labelled images (hard labels) + test images
+  with the teacher's probabilities (soft cross-entropy); each epoch = all labelled + as many freshly drawn test images.
+- Inductive check (70% split, val never in the pool): student 0.855 vs teacher 0.868 = a single model.
+- Transductive check (val images in the pool, never their labels = the LB situation): student 0.872 vs teacher 0.868;
+  the 3 students averaged 0.874. The weaker the member, the more it gains (D 0.848 -> 0.872, V 0.855 -> 0.869, E 0).
+- LB: one student (st-D) 0.8604 = the whole 3-family teacher (D alone 0.8530); students averaged 0.8617 > students +
+  teacher 0.8605 (mixing the teacher back in dilutes). Round 2 (teacher rebuilt with the students): labels change
+  1-2% -> converged, nothing new.
+- For a NEW test set the gain disappears unless we distil again on it (todo.txt §8, private test set).
+
+ENSEMBLES -> one strong member per backbone family, equal weights
+- Families decide: test labels differ 4% within a family, 8-11% across. Val: without the ViT -0.014, ConvNeXt-only
+  -0.015; 2-3 members per family or all 14 runs: never better.
+- LB: 2 per family 0.8564 vs 0.8602 (-0.004); 3 folds in the D slot 0.8579 (-0.0023): weaker or redundant members
+  dilute. Swapping pl-d for the aux run in the D slot: +0.005.
+- Weights tuned on val overfit: greedy selection 0.888 in-sample, 0.866 honest, below equal weights 0.874.
+  Arithmetic = geometric = sharpness-normalised average; majority vote -0.003.
+- Val promises more than the LB gives: ens-3fam val +0.019 over its best member, LB +0.002.
+- MixUp members make the average worse (val -0.007): the models are already under-confident (label smoothing 0.1),
+  MixUp lowers confidence further. Temperature changes to a member: always worse.
+
+TTA -> 8 exact rotations / flips
+- 16 or 32 views (45 / 22.5 degree steps): val tie for the ensemble (each member +0.002..0.005, NLL -3..4%).
+
+CLASS-7 CORRECTION -> superseded by the prior match
+- Class 7 is predicted on 16-17% of test vs 14.8% in train and 13.9% on val. Not noise, sky, size or centring; maybe
+  the colour trap (above). prob_7 x s: LB +0.0014..+0.003 (two of two); s = 0.6 (= train share) beat 0.5 by +0.0019,
+  0.7 tied.
+- Class offsets tuned on val: LB worse 8 times of 9 -> only train-share priors. AdaBN (test BatchNorm stats): -0.005.
+
+CLASS 0 = THE LABEL CEILING
+- Class-0 F1 0.50-0.55 in every model and ensemble; the models miss the SAME images (13 of 36 val 0s missed by all 29
+  runs). Lost weighted F1 by class (pl-d): 0 21%, 7 16%, 5 14%, 6 12%, 2 10%.
+- 48 val images (8%) are wrong in >= 90% of 29 runs: by eye ~15-20 wrong-looking labels, ~10 neighbour-class
+  boundaries, ~10 too small / faint, ~7 tails / companions. The test labels carry the same noise.
+- Dropping the 48 from training: LB -0.0009 (noise). Relabeling train: no (labelfix -0.025).
+- Galaxy size is not the bottleneck: smallest fifth 0.86, largest 0.80.
+
+BACKBONES AND RECIPES
+- Pretrained beats scratch: ViT-B +0.055 over the best CNN.
+- DINOv3 ConvNeXt-B at lr 1e-5, no layer decay, batch 16 (team recipe) beats EUPE at our recipe: +0.007 on equal
+  terms (pl-d vs s1f); val ranked it the other way. At lr 3e-4 the DINOv3 ConvNeXt broke at the start (val 0.825).
+- EUPE ConvNeXt-B +0.010 over ViT-B at the same recipe. Bigger (ConvNeXt-L 0.8507, ViT-L 0.8422): no gain.
+- EUPE one-change batch: warmup 3 / plateau patience 5 tie; layer decay 0.85 -0.011, lr 1e-4 -0.013 (both adapt the
+  backbone less: train F1 0.87-0.91 vs 0.94). ViT-B: layer decay 0.75 + lr 3e-4 + drop path 0.2 +0.013.
+- The 12-06 defaults (no rotation / zoom): -0.007; crop alone no effect; amp no effect on val.
+- Full retrain on all 2,986 vs the 70% model: +0.006 (vit3e-4).
+- Best vs last epoch: best/ won only where the run memorised (cos100, +0.007); elsewhere a tie.
+
+PSEUDO-LABELS (night 12-06) -> no visible LB gain
+- Teacher prob average, confidence >= 0.8 (class 0 >= 0.7), per-class quota at train shares, student fresh from the
+  pretrained backbone. P1 2,091 -> P4 5,753 images, saturated. Val S1-S5 0.858-0.865 (noise); LB S3 0.8448 vs the
+  plain EUPE 0.8453-0.8460. ~36 wrong labels per 1000 at confidence 0.8. Distillation replaced it.
+
+VAL vs LB, NOISE
+- LB seed noise ~0.001 (run0_dedup, two seeds: 0.7778 / 0.7789 with 13% of test labels different).
+- Val ranks settings poorly (CNN Spearman -0.1; pl-d vs s1f wrong sign). Val-LB gap 0.065 on e991 (sabotaged twins
+  in val), ~0.02 since (the colour trap, above).
+
+DATA CLEANING ON THE LB (CNN)
+- Sabotaged copies kept with corrected labels: -0.025. Dropped: -0.002 (noise) but an honest val -> dropped.
+- No class weights +0.021 over sqrt weights (weighted F1 favours the big classes). Gain balance off: no effect.
+
+CNN ERA (12-02 / 12-04, best 0.7801)
+- Enough capacity (memorises train) but learns slowly; spirals 5/6/7 = 60% of the lost weighted F1. EMA decay must
+  warm up; TTA +0.007 val.
+
+
+======================================================================
+4. HOW WE DECIDE + CURRENT DEFAULTS
+======================================================================
+- One change per run against a reference, on the fixed 70/20/10 split (split_seed 0).
+- Val can veto (memorising, broken starts), not rank: one LB probe per question.
+- A submission = full retrains (finetune.py --predict), or their family average (make_ens.py) + prior match.
+- Holdout: stored in each run.json, never printed; read once at the very end (one-liner in §5).
+Defaults (scripts/finetune.py; old runs rebuild with their own settings via classifier_model.LEGACY):
+  backbone       DINOv3 ConvNeXt-B (convnext_base.dinov3_lvd1689m), ImageNet normalization
+  optimization   AdamW lr 1e-5, no layer decay, weight decay 0.05, batch 16, warmup 3; lr x 0.3 when val loss stalls
+                 5 epochs; early stop after 15 epochs without a val-F1 gain; cap 100; EMA 0.998
+  model kept     70%: the best-val-F1 epoch. Full retrain: the run's lr plan replayed, last (EMA) weights
+  model          drop path 0.1, head dropout 0.2; aux heads (training only): 6 vs 7 0.30, class 0 vs rest 0.25
+  loss           cross-entropy, no class weights, label smoothing 0.1
+  data           labels.csv (2,986), ungain + gain balance (inert: ~3 sabotaged images left)
+  augmentation   rot90/flips, rotation 0.5 (+-45), crop 0.5 (0.8-1.0), sky shift 0.5, blur 0.1, jitter 0.5, no MixUp
+  inference      TTA x8; test images from GALAXY_TEST_DIR if set (dataset_processed/test_unperm = restored)
+  speed          8 GB GPU: --grad_checkpointing (and amp); new-baseline 45 epochs, full retrain ~1 h
+
+
+======================================================================
+5. HOW TO RUN
+======================================================================
+  python scripts/finetune.py [--tag x] [--<field> v ...] [--full]
+        one run on the 70/20/10 split -> runs/<time>_<tag>/ (every config field is a flag); --full: + retrain on all
+  python scripts/finetune.py --predict runs/<run> [--retrain-epochs N]
+        retrain on all 2,986 images, the run's lr plan replayed -> <run>/full/submission.csv + submission_probs.csv
+  python scripts/finetune.py --predict runs/<run> --split-model     the 70% model's test csv (an LB probe)
+  python scripts/finetune.py --resume runs/<run>                    continue a stopped run
+  python scripts/make_ens.py <out.csv> <fam1> <fam2> ... [--rule prior|c7|none] [--teacher] [--ref <csv>]
+        family average of full retrains (runs of one family joined by '+', no spaces), then the rule (default prior);
+        --teacher: write corrected, renormalised probs = a teacher csv; --ref: count labels changed vs a file
+  Student from a finished run: copy its config.json, run.json, history.csv to runs/<new>/, set "distill":
+        "runs/teachers/<T>.csv" and "pseudo": "" in both jsons, then python scripts/finetune.py --predict runs/<new>
+  Colour fix: python scripts/unpermute_test.py (restore test) ; python scripts/predict_saved.py <runs> (saved models
+        on the restored test -> runs/unperm/) ; GALAXY_TEST_DIR=$PWD/dataset_processed/test_unperm for training
+  Holdout, last day, ONCE:
+        python -c "import json; print(json.load(open('runs/<run>/run.json'))['results']['holdout']['weighted_f1'])"
+
+
+======================================================================
+6. REPRODUCE THE BEST (0.8648)
+======================================================================
+Each run = its folder's config.json + run.json + history.csv (+ pseudo_labels.csv for S3). --predict replays the
+retrain (GPU training is not bit-identical: LB within ~0.001); the make_ens steps are exact (checked 12-08: T1.csv
+rebuilt byte for byte). runs/ is not in git: these recipe files live on Federico's PC.
+  1. teacher members: python scripts/finetune.py --predict runs/<run> for 20261206-232711_class0_fold0,
+     20261207-003220_class0_fold1, 20261207-034926_class0_fold4, 20261206-212615_pl-s3-r2-t6,
+     20261204-040758_dinov3_b_lld3e-4
+  2. teacher: python scripts/make_ens.py runs/teachers/T1.csv runs/20261206-232711_class0_fold0+runs/20261207-003220_
+     class0_fold1+runs/20261207-034926_class0_fold4 runs/20261206-212615_pl-s3-r2-t6 runs/20261204-040758_dinov3_b_
+     lld3e-4 --rule c7 --teacher
+  3. students: python scripts/finetune.py --predict runs/20261208-student-{cnx,vit,eupe}-T1
+  4. file: python scripts/make_ens.py <out.csv> runs/20261208-student-cnx-T1 runs/20261208-student-vit-T1
+     runs/20261208-student-eupe-T1
+The colour-fixed version: todo.txt §8.
+
+
+======================================================================
+7. RUN FOLDERS (runs/<folder>)
+======================================================================
+  CNN        e991 20261202-211922_e991; run0 20261203-002218_run0 (+ _dedup, _dedup_s1, _fixed); lr4e-2
+             20261203-015822; lr4e-3 20261203-024735; nogb 20261203-032358_lr4e-3_nogb; cwnone
+             20261203-035638_lr4e-3_cwnone; labelfix 20261203-175147_labelfix
+  ViT-B      dinov3_b 20261203-033521; vit_dedup 20261204-023321_dinov3_b_dedup; vit_cwnone / vit_lld3e-4 (= vit3e-4)
+             / vit_lld85 / vit_lld 20261204-{024340,040758,052233,090225}_dinov3_b_*; A1-A4 20261206-{140838_a1-rot,
+             144515_a2-rot-always, 152040_a3-rot-jitter, 155414_a4-rot-mixup} (teammate, old code);
+             vit-team 20261208-013323 (stopped)
+  EUPE       cnx_eupe 20261205-024217_convnext_b_eupe; cnx_{wu3,ld85,lr1e-4,pl5} 20261205-{110919,131931,153026,
+             172853}; cos100 20261206-012000; new_base 20261206-113513; b-ld95 20261206-133722; c2_crop
+             20261206-151004; c1 20261206-162618_c1-noamp; S1-S5 20261206-184026_pl-student, 20261206-195449_pl-s2-
+             c0thr07, 20261206-212615_pl-s3-r2-t6 (= S3), 20261207-004154_pl-s4-r3-t7, 20261207-025414_pl-s5-p3-mixup;
+             s1f 20261206-233355_pl-student; colleague's CV 20261207-180544_cv5_eupe_pl_f0 (5 folds + OOF inside)
+  DINOv3 CNX cnx_dinov3 20261205-050858_convnext_b_dinov3 (broken start); d 20261206-225316_d-dinov3-lr1e-5;
+             pl-d 20261207-010538_pl-d (+ _pl-d-nohard); new-baseline 20261207-173419_new-baseline; aux run
+             20261207-034926_class0_fold4; folds 0 / 1 20261206-232711_class0_fold0, 20261207-003220_class0_fold1;
+             aux-mainpair 20261208-aux-mainpair
+  4th family cnxv2 20261208-062731 (ConvNeXt-V2-B); siglip2-b 20261208-150803_siglip2-b; siglip2-b-wu3
+             20261208-165330_siglip2-b-wu3 (stopped at epoch 18)
+  Distill    distill-check 20261208-015947; distill-trans 20261208-032530; distill-trans-vit 20261208-074755;
+             distill-trans-eupe 20261208-083228; students 20261208-student-{cnx,vit,eupe}-T1; round 2
+             20261208-student2-cnx-T2; ConvNeXt-L student 20261208-student-cnxL-T1; colour-fix students
+             20261208-student-{cnx,vit,eupe}-T1u; teachers in runs/teachers/ (T70, T70v, T1, T2, T1u)
+  Ensembles  ens-3fam 20261207-182533; ens-3fam-aux 20261207-191442; colour fix runs/unperm/
+
+
+======================================================================
+8. OPEN / NOT DONE
+======================================================================
+[~] Colour fix: files A / B / C (todo.txt §8)
+[ ] Holdout read once at the end; final selection of two files on Kaggle
+[ ] The aux run's folds 0-3 on the teammate's PC (5-fold OOF 0.860; class-0 fusion: no gain on the metric)
+[ ] Not tried (course logbook): larger input size, RandAugment / TrivialAugment, ensembles of different input sizes,
+    seed spread per setting; channel-shuffle augmentation (as an ablation for the report)
+[ ] Only if time: sky / blur ablations (~0.003 at stake), soft-F1 / focal loss, seed ensemble of the best recipe
+[-] Not pursued: relabeling train, dropping hard images, val-tuned weights or offsets, unanimity rules for class 0,
+    round-2 distillation (converged), more TTA views (tie), seeds or folds in a family slot (-0.0023)
+[-] Dropped for lack of time: lr search, our own 5-fold CV, OneCycle, wider CNN, denoise ablation, plateau vs cosine

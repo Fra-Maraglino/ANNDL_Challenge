@@ -233,11 +233,14 @@ dataset_processed/*
 !dataset_processed/label_review.csv
 !dataset_processed/labels.csv
 !dataset_processed/pseudo_labels.csv
+!dataset_processed/test_perm.csv
 
 # docs folder 
 docs/*
 !docs/todo.txt
 !docs/dataset_findings.txt
+!docs/experiments.txt
+!docs/hyperparameters.md
 
 # project outputs, re-created by the scripts (gitignore comments must be on their own line)
 # training runs: weights, plots, predictions, submissions
