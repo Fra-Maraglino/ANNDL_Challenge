@@ -20,16 +20,19 @@ Words used below
 ======================================================================
 1. STATUS (12-08 evening, deadline midnight)
 ======================================================================
+- Final file (team choice): unperm/C_D2VE-none.csv, LB 0.8760 = the T1u students D (x2) | V | E, argmax. D alone
+  scores 0.0013 more: LB noise, and the best of three single scores; an ensemble should hold better on private.
 - Best LB 0.8773: ONE student, st-D re-distilled from T1u on the restored test (student-cnx-T1u, its own
   submission.csv, no prior match). File A = the 3 old students (D | V | E) on the restored test + prior: 0.8759
   (runs/unperm/A_students3-unperm-prior.csv). Before the fix: 0.8648, the same models on the test as given.
 - Found 12-08 evening: 35% of the test images have shuffled colour channels (dataset_findings.txt §2d). On shuffled
   val images a model loses 0.051 -> ~0.018 expected on the LB. The fix (todo.txt §8):
     A  the saved students on the restored test + prior            runs/unperm/A_students3-unperm-prior.csv   0.8759
-    B  the saved teacher members on the restored test + prior     runs/unperm/B_teacher-unperm-prior.csv
+    B  the saved teacher members on the restored test + prior     runs/unperm/B_teacher-unperm-prior.csv     0.8729
     C  students re-distilled from T1u on the restored images      runs/unperm/C_*.csv
-       single students: D 0.8773, E 0.8685 (colleague's PC, checked: predicted on the restored test); the 3 + prior
-       (C_students3-T1u-prior) 0.8742. The prior match's main change on the restored test: class 0 +1.1 pp
+       single students: D 0.8773, E 0.8685, V 0.8679 (colleagues' PCs, checked: predicted on the restored test); the 3 + prior
+       (C_students3-T1u-prior) 0.8742, no prior 0.8738, D twice + V + E no prior 0.8760: the more weight on D, the
+       better; the prior does nothing here (+0.0004). Unlike the T1 students (3 averaged > best single by 0.001)
 - Still to do: the holdout read once; select the two final files on Kaggle.
 
 
@@ -40,8 +43,12 @@ Words used below
   COLOUR FIX (12-08 evening)
   student-cnx-T1u (single)                st-D re-distilled from T1u on the restored test, argmax -        0.8773  BEST
   unperm/A_students3-unperm-prior         the 3 students on the restored test, prior              -        0.8759
+  unperm/C_D2VE-none                      T1u students D (x2) | V | E, argmax                     -        0.8760  FINAL
   unperm/C_students3-T1u-prior            the 3 T1u students, prior                               -        0.8742
+  unperm/C_students3-T1u-none             the 3 T1u students, argmax                              -        0.8738
+  unperm/B_teacher-unperm-prior           the teacher members (aux | S3 | ViT-B) restored, prior  -        0.8729
   student-eupe-T1u (single)               st-E re-distilled from T1u (colleague's PC), argmax     -        0.8685
+  student-vit-T1u (single)                st-V re-distilled from T1u (colleague's PC), argmax     -        0.8679
   DISTILLED STUDENTS (full retrains, teacher T1 on test)
   ens-3fam-aux/ens-students3-prior        st-D | st-V | st-E + prior                              -        0.8648
   ens-3fam-aux/ens-students-cnxBL-prior   (st-D + st-ConvNeXt-L) | st-V | st-E + prior            -        0.8640

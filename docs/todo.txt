@@ -77,8 +77,10 @@ Legend:  [x] done   [ ] to do   [~] partly   [-] not doing
        runs/20261208-student-<cnx|eupe|vit>-T1u   (without GALAXY_TEST_DIR it distils on the shuffled images)
        -> make_ens.py -> C (new students + the step-1 ones for the rest) after each
     Code: uncommitted (scripts/unpermute_test.py, predict_saved.py, make_ens.py, GALAXY_TEST_DIR in classifier_model.py)
-[ ] Final selection on Kaggle (before midnight): two files chosen by evidence, not by the public LB alone
-[ ] Port the pipeline to the final notebook, colour restore included
+[~] Final selection on Kaggle (before midnight): two files chosen by evidence, not by the public LB alone
+    Ticked: C_D2VE-none (0.8760, the final ensemble)
+[x] Port the pipeline to the final notebook, colour restore included (Neural_Net_Worth_Challenge.ipynb: load mode =
+    every file rebuilt from the tracked run folders, MD5-checked; retrain mode; clean_dataset.ipynb section 13)
 [ ] Private test set: in every case first restore the channel order (unpermute_test.py on the new images). The
     students' gain is transductive (on unseen images one student = a single model, val 0.855 vs teacher 0.868).
     Find out which case: (a) Kaggle private LB = the rest of the same 14,736 test images -> nothing more to do;

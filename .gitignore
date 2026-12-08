@@ -243,8 +243,30 @@ docs/*
 !docs/hyperparameters.md
 
 # project outputs, re-created by the scripts (gitignore comments must be on their own line)
-# training runs: weights, plots, predictions, submissions
-runs/
+# training runs: weights, plots, predictions, logs stay local. Tracked: every run's recipe and scores (config.json,
+# run.json, history.csv, pseudo_labels.csv), the teachers, and the test probabilities Neural_Net_Worth_Challenge.ipynb
+# rebuilds the submissions from
+runs/**
+!runs/**/
+!runs/*/config.json
+!runs/*/run.json
+!runs/*/history.csv
+!runs/*/pseudo_labels.csv
+!runs/teachers/T1.csv
+!runs/teachers/T1u.csv
+!runs/20261204-040758_dinov3_b_lld3e-4/full/submission_probs.csv
+!runs/20261206-232711_class0_fold0/full/submission_probs.csv
+!runs/20261207-003220_class0_fold1/full/submission_probs.csv
+!runs/20261207-034926_class0_fold4/full/submission_probs.csv
+!runs/20261206-212615_pl-s3-r2-t6/full/submission_probs.csv
+!runs/20261208-student-cnx-T1/full/submission_probs.csv
+!runs/20261208-student-vit-T1/full/submission_probs.csv
+!runs/20261208-student-eupe-T1/full/submission_probs.csv
+!runs/20261208-student-cnx-T1u/full/submission_probs.csv
+!runs/20261208-student-vit-T1u/full/submission_probs.csv
+!runs/20261208-student-eupe-T1u/full/submission_probs.csv
+!runs/20261208-student-cnx-T1u/full/submission.csv
+!runs/unperm/*/full/submission_probs.csv
 # model weights anywhere
 *.pt
 # python scripts/augmentation.py preview

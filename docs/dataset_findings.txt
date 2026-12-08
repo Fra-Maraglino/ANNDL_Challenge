@@ -137,7 +137,8 @@ Legend:  [x] done   [ ] to do   [~] partly done   [-] decided NOT to do
   (class counts in the header).
 - Class 4 = 56 images (~11 in val): its F1 is noisy.
 [x] The notebook writes only labels.csv (section 12); scripts/copy_clean.py copies those images to train/
-[ ] Re-run the notebook end to end in a FRESH kernel (the noise_train cache only checks the length), then copy_clean.py
+[x] Re-run the notebook end to end in a FRESH kernel (the noise_train cache only checks the length), then copy_clean.py
+    (12-08: labels.csv and test_perm.csv identical to the tracked ones)
 [ ] Sanity-check script: no bucket_with_test id in labels.csv, expected class counts
 
 ----------------------------------------------------------------------

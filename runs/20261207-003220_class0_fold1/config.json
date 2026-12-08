@@ -1,0 +1,88 @@
+{
+  "config": {
+    "ungain": true,
+    "num_classes": 10,
+    "channels": [
+      32,
+      64,
+      128,
+      256,
+      512,
+      512
+    ],
+    "pool": "avgmax",
+    "dropout": 0.2,
+    "batch_size": 16,
+    "tta": true,
+    "amp": false,
+    "epochs": 100,
+    "warmup_epochs": 3,
+    "lr": 1e-05,
+    "scheduler": "plateau",
+    "plateau_patience": 5,
+    "plateau_factor": 0.3,
+    "plateau_threshold": 0.001,
+    "min_lr_factor": 0.0005,
+    "weight_decay": 0.05,
+    "ema": 0.998,
+    "label_smoothing": 0.1,
+    "class_weighting": "sqrt",
+    "val_frac": 0.2,
+    "holdout_frac": 0.1,
+    "split_seed": 0,
+    "fold": 1,
+    "n_folds": 5,
+    "seed": 72,
+    "backbone": "convnext_base.dinov3_lvd1689m",
+    "pretrained": true,
+    "drop_path": 0.1,
+    "layer_decay": 1.0,
+    "grad_checkpointing": false,
+    "selection_metric": "f1",
+    "pair_aux_weight": 0.3,
+    "class0_aux_weight": 0.3,
+    "class0_hard_neg_weight": 0.1,
+    "early_stopping_patience": 15,
+    "early_stopping_min_delta": 0.001
+  },
+  "aug_config": {
+    "mean": [
+      0.485,
+      0.456,
+      0.406
+    ],
+    "std": [
+      0.229,
+      0.224,
+      0.225
+    ],
+    "gain_balance": true,
+    "gain_range": [
+      1.7,
+      2.4
+    ],
+    "flip_p": 1.0,
+    "rot_p": 0.5,
+    "rot_deg": 45.0,
+    "crop_p": 0.5,
+    "crop_scale": [
+      0.8,
+      1.0
+    ],
+    "sky_p": 0.5,
+    "sky_range": [
+      20.0,
+      45.0
+    ],
+    "blur_p": 0.1,
+    "blur_sigma": [
+      0.5,
+      1.0
+    ],
+    "jitter_p": 0.5,
+    "brightness": 0.1,
+    "contrast": 0.1,
+    "mixup_p": 0.0,
+    "mixup_alpha": 0.2
+  }
+}
